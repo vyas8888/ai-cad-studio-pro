@@ -1,0 +1,43 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    CAD_FOLDER=/app/cad_data \
+    OUTPUT_FOLDER=/app/cad_data/Dynamic_Output \
+    FREECAD_CMD=freecadcmd \
+    PUBLIC_MODE=on \
+    ALLOW_DELETE=false \
+    RATE_LIMIT_PER_MIN=15 \
+    GEMINI_MODEL=gemini-3.5-flash-lite \
+    PORT=8000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 \
+    python3-pip \
+    freecad \
+    libgl1 \
+    libglu1-mesa \
+    libxrender1 \
+    libxi6 \
+    libxext6 \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
+
+COPY main.py .
+COPY macros ./macros
+COPY frontend ./frontend
+
+RUN mkdir -p /app/cad_data/Dynamic_Output
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
+  CMD python3 -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", 8000)}/health')"
+
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

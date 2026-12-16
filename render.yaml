@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: ai-cad-studio-pro
+    runtime: docker
+    plan: standard
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: PUBLIC_MODE
+        value: "on"
+      - key: ALLOW_DELETE
+        value: "false"
+      - key: RATE_LIMIT_PER_MIN
+        value: "15"
+      - key: TUNNEL_MODE
+        value: "off"

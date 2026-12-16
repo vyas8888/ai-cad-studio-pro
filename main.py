@@ -1,0 +1,1161 @@
+import ast
+import io
+import json
+import math
+import os
+import platform
+import re
+import secrets
+import shutil
+import subprocess
+import time
+import zipfile
+from collections import defaultdict, deque
+from datetime import datetime
+from threading import Lock
+from typing import Literal, Optional
+
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from google import genai
+from google.genai import types as genai_types
+from pydantic import BaseModel, Field
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+app = FastAPI(title="AI CAD Studio Pro Backend", version="2.0.0")
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+gemini_client = (
+    genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=genai_types.HttpOptions(
+            timeout=90000,
+            retry_options=genai_types.HttpRetryOptions(attempts=2),
+        ),
+    )
+    if GEMINI_API_KEY
+    else None
+)
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+ALLOWED_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
+]
+FALLBACK_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+]
+
+# ---------- AUTH ----------
+TUNNEL_MODE = os.getenv("TUNNEL_MODE", "off").strip().lower() == "on"
+AUTH_USER = os.getenv("CAD_AUTH_USER", "admin")
+AUTH_PASS = os.getenv("CAD_AUTH_PASS", "changeme123")
+_security = HTTPBasic(auto_error=False)
+
+
+def require_auth(credentials: Optional[HTTPBasicCredentials] = Depends(_security)):
+    if not TUNNEL_MODE:
+        return
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required.",
+            headers={"WWW-Authenticate": 'Basic realm="CAD App"'},
+        )
+    ok_user = secrets.compare_digest(credentials.username.encode(), AUTH_USER.encode())
+    ok_pass = secrets.compare_digest(credentials.password.encode(), AUTH_PASS.encode())
+    if not (ok_user and ok_pass):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid credentials.",
+            headers={"WWW-Authenticate": 'Basic realm="CAD App"'},
+        )
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------- PATHS & CLOUD SETTINGS ----------
+IS_WINDOWS = platform.system().lower() == "windows"
+DEFAULT_CAD_FOLDER = r"C:\Users\Alok\Desktop\Cad-project" if IS_WINDOWS else os.path.join(BASE_DIR, "cad_data")
+CAD_FOLDER = os.getenv("CAD_FOLDER", DEFAULT_CAD_FOLDER)
+OUTPUT_FOLDER = os.getenv("OUTPUT_FOLDER", os.path.join(CAD_FOLDER, "Dynamic_Output"))
+JSON_FILE = os.path.join(CAD_FOLDER, "design_input.json")
+STATUS_FILE = os.path.join(CAD_FOLDER, "last_generation_status.json")
+
+_detected_fc_cmd = shutil.which("freecadcmd") or shutil.which("FreeCADCmd") or (
+    r"C:\Users\Alok\Downloads\FreeCAD 26.3\bin\freecadcmd.exe" if IS_WINDOWS else "/usr/bin/freecadcmd"
+)
+FREECAD_CMD = os.getenv("FREECAD_CMD", _detected_fc_cmd)
+FREECAD_EXE = os.getenv(
+    "FREECAD_EXE",
+    r"C:\Users\Alok\Downloads\FreeCAD 26.3\bin\freecad.exe" if IS_WINDOWS else _detected_fc_cmd,
+)
+MACRO_FILE = os.getenv(
+    "MACRO_FILE",
+    os.path.join(BASE_DIR, "macros", "Dynamic_CAD_Generator.FCMacro"),
+)
+FALLBACK_MACRO_FILE = (
+    r"C:\Users\Alok\AppData\Roaming\FreeCAD"
+    r"\v1-1\Macro\API_CAD_Integration.FCMacro"
+)
+
+PUBLIC_MODE = os.getenv("PUBLIC_MODE", "off").strip().lower() in ("on", "true", "1")
+ALLOW_DELETE = os.getenv("ALLOW_DELETE", "false" if PUBLIC_MODE else "true").strip().lower() in ("on", "true", "1")
+RATE_LIMIT_PER_MIN = int(os.getenv("RATE_LIMIT_PER_MIN", "15" if PUBLIC_MODE else "0"))
+_rate_buckets: dict[str, deque] = defaultdict(deque)
+_rate_lock = Lock()
+cad_lock = Lock()
+
+
+def check_rate_limit(request: Request):
+    if RATE_LIMIT_PER_MIN <= 0:
+        return
+    forwarded = request.headers.get("x-forwarded-for", "")
+    client_ip = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
+    now = time.monotonic()
+    with _rate_lock:
+        bucket = _rate_buckets[client_ip]
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_PER_MIN:
+            raise HTTPException(429, f"Rate limit exceeded ({RATE_LIMIT_PER_MIN} requests/minute). Please wait a moment.")
+        bucket.append(now)
+
+
+# ---------- PYDANTIC MODELS ----------
+class Hole(BaseModel):
+    radius: float = Field(gt=0)
+    x: float
+    y: Optional[float] = None
+    z: Optional[float] = None
+
+
+class Slot(BaseModel):
+    length: float = Field(gt=0)
+    width: float = Field(gt=0)
+    x: float
+    y: float
+    radius: Optional[float] = Field(default=None, gt=0)
+
+
+class FrontCutout(BaseModel):
+    x: float
+    z: float
+    width: float = Field(gt=0)
+    height: float = Field(gt=0)
+    depth: float = Field(gt=0)
+    face: Literal["front", "back"] = "front"
+
+
+class FingerCavity(BaseModel):
+    enabled: bool = False
+    width: float = Field(default=15.0, gt=0)
+    height: float = Field(default=12.0, gt=0)
+
+
+class AdditiveShape(BaseModel):
+    type: Literal["cylinder", "cone", "sphere"]
+    x: float
+    y: float
+    z: float
+    radius: Optional[float] = None
+    radius1: Optional[float] = None
+    radius2: Optional[float] = None
+    height: Optional[float] = None
+
+
+class BossFeature(BaseModel):
+    axis: Literal["x", "y", "z"] = "z"
+    direction: Literal["+", "-"] = "+"
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    outer_radius: float = Field(gt=0)
+    inner_radius: float = Field(default=0.0, ge=0)
+    height: float = Field(gt=0)
+    hole_depth: Optional[float] = Field(default=None, gt=0)
+
+
+class RibFeature(BaseModel):
+    axis: Literal["x", "y"] = "x"
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    length: float = Field(gt=0)
+    width: float = Field(gt=0)
+    height: float = Field(gt=0)
+    tapered: bool = True
+
+
+class DraftSettings(BaseModel):
+    enabled: bool = False
+    angle: float = Field(default=1.5, gt=0, lt=45)
+    neutral_face: Literal["front", "back", "bottom", "top"] = "front"
+
+
+class TaperSettings(BaseModel):
+    enabled: bool = False
+    scale: float = Field(default=0.85, ge=0.1, le=3.0)
+    axis: Literal["x", "y", "z"] = "z"
+
+
+class ShellSettings(BaseModel):
+    enabled: bool = False
+    wall_thickness: float = Field(default=3.0, gt=0)
+    open_face: Literal["back", "front", "top", "bottom", "left", "right", "both", "none"] = "back"
+
+
+class FilletSettings(BaseModel):
+    enabled: bool = False
+    radius: float = Field(default=2.0, gt=0, le=50)
+    target: Literal["outer", "vertical", "top", "bottom"] = "outer"
+
+
+class ChamferSettings(BaseModel):
+    enabled: bool = False
+    distance: float = Field(default=1.0, gt=0, le=50)
+    target: Literal["outer", "vertical", "top", "bottom", "open_rim"] = "open_rim"
+
+
+class PatternFeature(BaseModel):
+    type: Literal["linear", "circular"] = "linear"
+    feature: Literal["hole", "front_cutout", "slot"] = "hole"
+    plane: Literal["xy", "xz"] = "xz"
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    radius: Optional[float] = Field(default=None, gt=0)
+    width: Optional[float] = Field(default=None, gt=0)
+    height: Optional[float] = Field(default=None, gt=0)
+    length: Optional[float] = Field(default=None, gt=0)
+    depth: Optional[float] = Field(default=None, gt=0)
+    slot_radius: Optional[float] = Field(default=None, gt=0)
+    count_1: int = Field(default=3, ge=1, le=200)
+    spacing_1: float = 10.0
+    count_2: int = Field(default=1, ge=1, le=200)
+    spacing_2: float = 0.0
+    center_x: float = 0.0
+    center_2: float = 0.0
+    pattern_radius: Optional[float] = Field(default=None, gt=0)
+    count: int = Field(default=6, ge=2, le=200)
+    start_angle: float = 0.0
+    total_angle: float = Field(default=360.0, gt=0, le=360.0)
+
+
+class MirrorSettings(BaseModel):
+    enabled: bool = False
+    planes: list[Literal["x", "y", "z"]] = Field(default_factory=lambda: ["x"])
+    include_holes: bool = True
+    include_slots: bool = True
+    include_cutouts: bool = True
+    include_advanced_holes: bool = True
+    include_additives: bool = True
+    include_extrude: bool = True
+    include_cut: bool = True
+    include_revolve: bool = True
+    include_bosses: bool = True
+    include_ribs: bool = True
+
+
+class ExtrudeFeature(BaseModel):
+    profile: Literal["rectangle", "circle", "polygon"] = "rectangle"
+    operation: Literal["add", "subtract"] = "add"
+    axis: Literal["x", "y", "z"] = "z"
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    depth: float = Field(gt=0)
+    width: Optional[float] = Field(default=None, gt=0)
+    height: Optional[float] = Field(default=None, gt=0)
+    radius: Optional[float] = Field(default=None, gt=0)
+    points: list[list[float]] = Field(default_factory=list)
+
+
+class RevolveFeature(BaseModel):
+    operation: Literal["add", "subtract"] = "add"
+    axis: Literal["x", "y", "z"] = "z"
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    angle: float = Field(default=360.0, gt=0, le=360.0)
+    profile: list[list[float]] = Field(default_factory=list)
+
+
+class AdvancedHole(BaseModel):
+    hole_type: Literal["counterbore", "countersink", "threaded"] = "counterbore"
+    axis: Literal["x", "y", "z"] = "z"
+    direction: Literal["+", "-"] = "+"
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    radius: float = Field(gt=0)
+    depth: float = Field(gt=0)
+    cb_radius: Optional[float] = Field(default=None, gt=0)
+    cb_depth: Optional[float] = Field(default=None, gt=0)
+    cs_radius: Optional[float] = Field(default=None, gt=0)
+    cs_angle: float = Field(default=90.0, ge=30.0, le=150.0)
+    pitch: float = Field(default=0.7, gt=0)
+    nominal_radius: Optional[float] = Field(default=None, gt=0)
+
+
+class Features(BaseModel):
+    draft: DraftSettings = Field(default_factory=DraftSettings)
+    taper: TaperSettings = Field(default_factory=TaperSettings)
+    shell: ShellSettings = Field(default_factory=ShellSettings)
+    holes: list[Hole] = Field(default_factory=list)
+    slots: list[Slot] = Field(default_factory=list)
+    front_cutouts: list[FrontCutout] = Field(default_factory=list)
+    finger_cavity: Optional[FingerCavity] = None
+    advanced_holes: list[AdvancedHole] = Field(default_factory=list)
+    patterns: list[PatternFeature] = Field(default_factory=list)
+    mirror: MirrorSettings = Field(default_factory=MirrorSettings)
+    extrude: list[ExtrudeFeature] = Field(default_factory=list)
+    cut: list[ExtrudeFeature] = Field(default_factory=list)
+    revolve: list[RevolveFeature] = Field(default_factory=list)
+    additive_shapes: list[AdditiveShape] = Field(default_factory=list)
+    bosses: list[BossFeature] = Field(default_factory=list)
+    ribs: list[RibFeature] = Field(default_factory=list)
+    fillet: FilletSettings = Field(default_factory=FilletSettings)
+    chamfer: ChamferSettings = Field(default_factory=ChamferSettings)
+
+
+class CADDesign(BaseModel):
+    mode: Literal["parametric"] = "parametric"
+    design_name: str = "My_CAD_Model"
+    shape: Literal["box", "cylinder"]
+    dimensions: dict[str, float]
+    unit: Literal["mm"] = "mm"
+    features: Features = Field(default_factory=Features)
+
+
+class ScriptCADDesign(BaseModel):
+    mode: Literal["freecad_script"] = "freecad_script"
+    design_name: str = "Custom_CAD_Part"
+    unit: Literal["mm"] = "mm"
+    script: str = Field(min_length=20, max_length=30000)
+    allow_multi_solid: bool = False
+    design_notes: Optional[str] = None
+
+
+class BoxDesign(BaseModel):
+    design_name: str = "My_CAD_Box"
+    length: float = Field(gt=0)
+    width: float = Field(gt=0)
+    height: float = Field(gt=0)
+
+
+class DesignPrompt(BaseModel):
+    prompt: str = Field(min_length=3, max_length=8000)
+    model: Optional[str] = None
+    current_design: Optional[dict] = None
+    force_mode: Optional[Literal["auto", "parametric", "freecad_script"]] = "auto"
+
+
+# ---------- VALIDATION & AST SECURITY ----------
+def _targets_overlap(ft, ct, shell_on, open_face):
+    if ft == ct:
+        return True
+    if ft == "outer" and ct in ("vertical", "top", "bottom"):
+        return True
+    if ct == "outer" and ft in ("vertical", "top", "bottom"):
+        return True
+    if shell_on and open_face != "none" and ct == "open_rim" and ft == open_face:
+        return True
+    return False
+
+
+def validate_design_data(data, status_code):
+    shape = data["shape"]
+    dims = data["dimensions"]
+    f = data["features"]
+    draft = f.get("draft", {})
+    taper = f.get("taper", {})
+    shell = f.get("shell", {})
+    fillet = f.get("fillet", {})
+    chamfer = f.get("chamfer", {})
+
+    if draft.get("enabled") and taper.get("enabled"):
+        raise HTTPException(status_code, "Enable either Draft or Taper, not both.")
+
+    if shape == "box":
+        for k in ("length", "width", "height"):
+            if not math.isfinite(dims.get(k, 0)) or dims.get(k, 0) <= 0:
+                raise HTTPException(status_code, "Box requires positive finite length, width and height.")
+    else:
+        for k in ("radius", "height"):
+            if not math.isfinite(dims.get(k, 0)) or dims.get(k, 0) <= 0:
+                raise HTTPException(status_code, "Cylinder requires positive finite radius and height.")
+        if any([f.get("slots"), f.get("front_cutouts")]):
+            raise HTTPException(status_code, "Slots and front_cutouts are box-only.")
+        if f.get("finger_cavity") and f["finger_cavity"].get("enabled"):
+            raise HTTPException(status_code, "finger_cavity is box-only.")
+
+    shell_on = bool(shell.get("enabled"))
+    open_face = shell.get("open_face", "back" if shape == "box" else "top")
+    if fillet.get("enabled") and chamfer.get("enabled"):
+        if _targets_overlap(fillet["target"], chamfer["target"], shell_on, open_face):
+            raise HTTPException(status_code, "Fillet and Chamfer targets overlap. Use non-overlapping targets.")
+    if chamfer.get("enabled") and chamfer["target"] == "open_rim":
+        if not shell_on or open_face == "none":
+            raise HTTPException(status_code, "chamfer open_rim requires shell enabled with an open face.")
+        if chamfer["distance"] >= shell.get("wall_thickness", 0):
+            raise HTTPException(status_code, "open_rim chamfer distance must be less than wall_thickness.")
+
+    for i, item in enumerate(f.get("additive_shapes", []), 1):
+        kind = item["type"]
+        if kind == "cylinder" and (not item.get("radius") or not item.get("height")):
+            raise HTTPException(status_code, f"Additive cylinder {i} requires radius and height.")
+        if kind == "cone" and (item.get("radius1") is None or item.get("radius2") is None):
+            raise HTTPException(status_code, f"Additive cone {i} requires radius1 and radius2.")
+        if kind == "sphere" and not item.get("radius"):
+            raise HTTPException(status_code, f"Additive sphere {i} requires radius.")
+
+
+FORBIDDEN_CALLS = {
+    "eval", "exec", "compile", "__import__", "open", "input",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "dir",
+    "breakpoint", "exit", "quit",
+}
+
+
+ALLOWED_SCRIPT_IMPORTS = {"math", "Part", "FreeCAD"}
+
+
+def validate_freecad_script_ast(script: str) -> None:
+    """Ensure AI-generated FreeCAD Python script is safe and defines build_model()."""
+    try:
+        tree = ast.parse(script)
+    except SyntaxError as exc:
+        raise ValueError(f"Generated FreeCAD script has a syntax error on line {exc.lineno}: {exc.msg}")
+
+    has_build_model = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name not in ALLOWED_SCRIPT_IMPORTS:
+                    raise ValueError(
+                        f"Import '{alias.name}' is not allowed. Only math, Part, and FreeCAD are allowed."
+                    )
+        if isinstance(node, ast.ImportFrom):
+            if node.module not in ALLOWED_SCRIPT_IMPORTS:
+                raise ValueError(
+                    f"Import from '{node.module}' is not allowed. Only math, Part, and FreeCAD are allowed."
+                )
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            raise ValueError("global/nonlocal statements are not allowed in FreeCAD scripts.")
+        if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            raise ValueError(f"Access to dunder attribute '{node.attr}' is not allowed.")
+        if isinstance(node, ast.Name) and node.id.startswith("__"):
+            raise ValueError(f"Access to dunder identifier '{node.id}' is not allowed.")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALLS:
+            raise ValueError(f"Call to '{node.func.id}' is not allowed in FreeCAD scripts.")
+        if isinstance(node, ast.FunctionDef) and node.name == "build_model":
+            has_build_model = True
+
+    if not has_build_model:
+        raise ValueError("FreeCAD script must define a function named 'build_model()' that returns a Part.Shape.")
+
+
+def resolve_model(requested: Optional[str]) -> str:
+    if requested and requested in ALLOWED_MODELS:
+        return requested
+    return DEFAULT_GEMINI_MODEL
+
+
+# ---------- AI PROMPTS ----------
+HYBRID_CAD_INSTRUCTION = """
+You are a Senior Mechanical CAD Engineer generating exact, manufacturable 3D models in FreeCAD 26.3 (all units in mm).
+You MUST output ONLY raw JSON (no Markdown fences, no prose outside JSON).
+
+You support TWO CAD generation modes:
+1. "parametric": Best for enclosures, boxes, housings, panels, cylindrical flanges, cups, sensor blocks.
+2. "freecad_script": Best for ANY custom or complex 3D mechanical part that is NOT a simple box/cylinder enclosure — e.g. spur/bevel gears, pulleys, L-brackets with gussets, heatsinks with fin arrays, impellers/turbines, pipe elbows/tees/manifolds, ergonomic handles, hinges, clamps, wrenches, knurled knobs, springs, brackets, custom assemblies, lofted/swept parts.
+
+CRITICAL ENGINEERING POLICY:
+- NEVER reject a normal design request with "needs_clarification" just because exact millimeter dimensions were not specified!
+- If the user gives a functional prompt (e.g. "Raspberry Pi 4 case with vents", "20-tooth spur gear", "NEMA 17 L-bracket", "finned heatsink", "desk phone stand"), infer standard real-world engineering dimensions in mm and document your chosen dimensions in "design_notes".
+- Only return "needs_clarification" if the request is completely meaningless (e.g. "asdf" or "make something").
+
+=== OUTPUT FORMAT ===
+Option A — Parametric Mode:
+{
+  "status": "success",
+  "mode": "parametric",
+  "design_notes": "Brief engineering summary of dimensions and features chosen.",
+  "questions": [],
+  "design": {
+    "mode": "parametric",
+    "design_name": "Short_Descriptive_Name",
+    "shape": "box" | "cylinder",
+    "dimensions": {"length": L, "width": W, "height": H} OR {"radius": R, "height": H},
+    "unit": "mm",
+    "features": {
+      "draft": {"enabled": false, "angle": 1.5, "neutral_face": "front"|"back"|"bottom"|"top"},
+      "taper": {"enabled": false, "scale": 0.85, "axis": "x"|"y"|"z"},
+      "shell": {"enabled": false, "wall_thickness": 3.0, "open_face": "back"|"front"|"top"|"bottom"|"left"|"right"|"both"|"none"},
+      "holes": [{"radius": R, "x": X, "y": Y} or {"radius": R, "x": X, "z": Z}],
+      "slots": [{"length": L, "width": W, "x": X, "y": Y}],
+      "front_cutouts": [{"face": "front"|"back", "x": X, "z": Z, "width": W, "height": H, "depth": D}],
+      "finger_cavity": null or {"enabled": true, "width": W, "height": H},
+      "advanced_holes": [{"hole_type": "counterbore"|"countersink"|"threaded", "axis": "x"|"y"|"z", "direction": "+"|"-", "x": X, "y": Y, "z": Z, "radius": R, "depth": D, "cb_radius": R2, "cb_depth": D2, "cs_radius": R2, "cs_angle": 90, "pitch": 0.7, "nominal_radius": null}],
+      "patterns": [{"type": "linear"|"circular", "feature": "hole"|"front_cutout"|"slot", "plane": "xy"|"xz", ...}],
+      "mirror": {"enabled": false, "planes": ["x"], "include_holes": true, "include_slots": true, "include_cutouts": true, "include_advanced_holes": true, "include_additives": true, "include_extrude": true, "include_cut": true, "include_revolve": false, "include_bosses": true, "include_ribs": true},
+      "extrude": [{"profile": "rectangle"|"circle"|"polygon", "operation": "add"|"subtract", "axis": "x"|"y"|"z", "x": X, "y": Y, "z": Z, "depth": D, "width": W, "height": H, "radius": R, "points": [[u,v],...]}],
+      "cut": [...],
+      "revolve": [{"operation": "add"|"subtract", "axis": "x"|"y"|"z", "x": X, "y": Y, "z": Z, "angle": 360, "profile": [[r,a],...]}],
+      "additive_shapes": [{"type": "cylinder"|"cone"|"sphere", "x": X, "y": Y, "z": Z, "radius": R, "radius1": R1, "radius2": R2, "height": H}],
+      "bosses": [{"axis": "z"|"y"|"x", "direction": "+"|"-", "x": X, "y": Y, "z": Z, "outer_radius": R_out, "inner_radius": R_in, "height": H, "hole_depth": D}],
+      "ribs": [{"axis": "x"|"y", "x": X, "y": Y, "z": Z, "length": L, "width": W, "height": H, "tapered": true}],
+      "fillet": {"enabled": false, "radius": 2.0, "target": "outer"|"vertical"|"top"|"bottom"},
+      "chamfer": {"enabled": false, "distance": 1.0, "target": "outer"|"vertical"|"top"|"bottom"|"open_rim"}
+    }
+  }
+}
+
+Coordinate rules for Parametric Mode:
+- Box spans X:[0, length], Y:[0, width], Z:[0, height]. Front face is Y=0, Back is Y=width, Bottom is Z=0, Top is Z=height.
+- Cylinder is centered at X=0, Y=0, Z:[0, height].
+- Never enable both draft and taper. Never overlap fillet and chamfer targets.
+- Bosses/additives/extrusions MUST overlap or touch the main body (>= 0.1 mm) so the final model is 1 connected solid!
+
+Option B — FreeCAD Script Mode (preferred for gears, brackets, heatsinks, pipe fittings, handles, mechanical parts, custom profiles):
+{
+  "status": "success",
+  "mode": "freecad_script",
+  "design_notes": "Brief engineering summary of the geometry, key dimensions (mm), and features.",
+  "questions": [],
+  "design": {
+    "mode": "freecad_script",
+    "design_name": "Short_Descriptive_Name",
+    "unit": "mm",
+    "allow_multi_solid": false,
+    "script": "def build_model():\n    ...\n    return shape"
+  }
+}
+
+Strict Rules for "script" in FreeCAD Script Mode:
+1. DO NOT write any `import` statements. Pre-loaded globals are: `App`, `FreeCAD`, `Part`, `Vector`, `Matrix`, `Rotation`, `Placement`, `math`.
+2. Define `def build_model():` returning ONE valid solid `Part.Shape` (in mm).
+3. Ensure all fused sub-parts overlap by at least 0.1 mm so `len(shape.Solids) == 1`.
+4. For boolean cuts, extend the cutter tool 1.0 mm past entry/exit surfaces to avoid coplanar artifacts.
+5. For `Part.makePolygon(pts)` -> `Part.Face(wire)`: ALWAYS close the polygon (`pts + [pts[0]]`) and check no duplicate consecutive points.
+6. Wrap optional `makeFillet` / `makeChamfer` calls carefully (filtering valid edges and checking radius < min_edge/3, or wrapping non-critical fillets in `try/except` so a tricky edge never breaks the build).
+7. Use `removeSplitter()` before returning if appropriate, and ensure `shape.isValid()` and `shape.Volume > 0`.
+"""
+
+
+def normalize_design_json(design_dict):
+    if not isinstance(design_dict, dict):
+        raise ValueError("Design must be a JSON object.")
+    if design_dict.get("mode") == "freecad_script" or "script" in design_dict:
+        design_dict["mode"] = "freecad_script"
+        design_dict.setdefault("unit", "mm")
+        design_dict.setdefault("design_name", "Custom_CAD_Part")
+        design_dict.setdefault("allow_multi_solid", False)
+        return design_dict
+
+    design_dict["mode"] = "parametric"
+    if design_dict.get("shape") in ("revolve", "extrude", "cut", "fillet", "chamfer", "shell", "draft", "taper"):
+        design_dict["shape"] = "box"
+        design_dict.setdefault("dimensions", {"length": 100, "width": 80, "height": 20})
+    if "shape" not in design_dict:
+        for shape_key in ("box", "cylinder"):
+            if shape_key in design_dict and isinstance(design_dict[shape_key], dict):
+                design_dict["shape"] = shape_key
+                design_dict["dimensions"] = design_dict.pop(shape_key)
+                break
+    if "dimensions" not in design_dict and design_dict.get("shape"):
+        if all(k in design_dict for k in ("length", "width", "height")):
+            design_dict["dimensions"] = {
+                "length": design_dict.pop("length"),
+                "width": design_dict.pop("width"),
+                "height": design_dict.pop("height"),
+            }
+        elif all(k in design_dict for k in ("radius", "height")):
+            design_dict["dimensions"] = {
+                "radius": design_dict.pop("radius"),
+                "height": design_dict.pop("height"),
+            }
+    design_dict.setdefault("unit", "mm")
+    design_dict.setdefault("design_name", "AI_CAD_Design")
+    if "features" not in design_dict:
+        feature_keys = [
+            "holes", "slots", "front_cutouts", "additive_shapes",
+            "advanced_holes", "patterns", "extrude", "cut", "revolve",
+            "draft", "taper", "shell", "fillet", "chamfer", "mirror",
+            "finger_cavity", "bosses", "ribs",
+        ]
+        features = {}
+        for key in feature_keys:
+            if key in design_dict:
+                features[key] = design_dict.pop(key)
+        design_dict["features"] = features
+    return design_dict
+
+
+def validate_and_dump_design(raw_design: dict, status_code: int = 422) -> dict:
+    design_dict = normalize_design_json(dict(raw_design))
+    if design_dict.get("mode") == "freecad_script":
+        script_design = ScriptCADDesign.model_validate(design_dict)
+        validate_freecad_script_ast(script_design.script)
+        return script_design.model_dump()
+    param_design = CADDesign.model_validate(design_dict)
+    data = param_design.model_dump()
+    validate_design_data(data, status_code)
+    return data
+
+
+def call_gemini_cad(contents, model_name: str) -> dict:
+    if gemini_client is None:
+        raise HTTPException(503, "Gemini API key is missing.")
+    candidate_models = [model_name] + [m for m in FALLBACK_MODELS if m != model_name]
+    response = None
+    last_err = None
+    for candidate in candidate_models:
+        try:
+            response = gemini_client.models.generate_content(
+                model=candidate,
+                contents=contents,
+                config={"response_mime_type": "application/json"},
+            )
+            if response and response.text:
+                break
+        except Exception as gemini_error:
+            last_err = str(gemini_error)
+            is_fallbackable = any(
+                code in last_err.upper()
+                for code in ("503", "504", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "TIMEOUT", "TIMED OUT", "DEADLINE")
+            )
+            if is_fallbackable:
+                continue
+            raise HTTPException(502, "Gemini call failed: " + last_err)
+    else:
+        raise HTTPException(503, "All Gemini models are currently busy or unavailable: " + (last_err or "unknown error"))
+
+    if not response or not response.text:
+        raise HTTPException(502, "Gemini returned an empty response.")
+    try:
+        return json.loads(response.text)
+    except json.JSONDecodeError:
+        # Strip accidental markdown fences if present
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.text.strip(), flags=re.IGNORECASE)
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            raise HTTPException(502, "Gemini returned invalid JSON.")
+
+
+# ---------- FREECAD RUNNER ----------
+def read_status_file():
+    if not os.path.isfile(STATUS_FILE):
+        return None
+    try:
+        with open(STATUS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _run_freecad_once(cad_data: dict) -> dict:
+    with cad_lock:
+        macro_to_use = MACRO_FILE if os.path.isfile(MACRO_FILE) else FALLBACK_MACRO_FILE
+        if not os.path.isfile(macro_to_use):
+            raise HTTPException(500, f"FreeCAD generator macro not found at {macro_to_use}")
+
+        os.makedirs(CAD_FOLDER, exist_ok=True)
+        os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+
+        payload = dict(cad_data)
+        safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", str(payload.get("design_name", "CAD_Model"))).strip("_") or "CAD_Model"
+        unique_name = f"{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
+        payload["design_name"] = unique_name
+
+        if os.path.isfile(STATUS_FILE):
+            try:
+                os.remove(STATUS_FILE)
+            except OSError:
+                pass
+
+        with open(JSON_FILE, "w", encoding="utf-8") as file:
+            json.dump(payload, file, indent=2)
+
+        expected_files = {
+            "FCStd": os.path.join(OUTPUT_FOLDER, unique_name + ".FCStd"),
+            "STEP": os.path.join(OUTPUT_FOLDER, unique_name + ".step"),
+            "STL": os.path.join(OUTPUT_FOLDER, unique_name + ".stl"),
+        }
+
+        env = os.environ.copy()
+        env["CAD_BASE_FOLDER"] = CAD_FOLDER
+        env["CAD_INPUT_FILE"] = JSON_FILE
+        env["CAD_OUTPUT_FOLDER"] = OUTPUT_FOLDER
+        env["CAD_STATUS_FILE"] = STATUS_FILE
+
+        # Prefer headless freecadcmd (fast, no GUI popup)
+        fc_cmd_resolved = FREECAD_CMD if os.path.isfile(FREECAD_CMD) else shutil.which(FREECAD_CMD)
+        if fc_cmd_resolved:
+            try:
+                proc = subprocess.run(
+                    [fc_cmd_resolved, macro_to_use],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired:
+                raise HTTPException(504, "Headless FreeCAD generation timed out after 120s.")
+            except Exception as error:
+                raise HTTPException(500, "Could not run FreeCADCmd: " + str(error))
+
+            st = read_status_file()
+            if st and st.get("status") == "error":
+                raise HTTPException(422, "FreeCAD Error: " + st.get("error", "Unknown CAD error"))
+            if proc.returncode != 0 and not all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in expected_files.values()):
+                err_tail = (proc.stderr or proc.stdout or "").strip()[-600:]
+                raise HTTPException(422, f"FreeCAD exited with code {proc.returncode}: {err_tail}")
+        else:
+            if not os.path.isfile(FREECAD_EXE):
+                raise HTTPException(500, "Neither FreeCADCmd nor FreeCAD executable was found.")
+            try:
+                process = subprocess.Popen([FREECAD_EXE, macro_to_use], env=env)
+            except Exception as error:
+                raise HTTPException(500, "Could not launch FreeCAD: " + str(error))
+
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                st = read_status_file()
+                if st and st.get("design_name") == unique_name and st.get("status") == "error":
+                    raise HTTPException(422, "FreeCAD Error: " + st.get("error", "Unknown CAD error"))
+                if all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in expected_files.values()):
+                    break
+                if process.poll() is not None:
+                    st = read_status_file()
+                    if st and st.get("status") == "error":
+                        raise HTTPException(422, "FreeCAD Error: " + st.get("error", "Unknown CAD error"))
+                    raise HTTPException(500, "FreeCAD closed before all CAD files were generated.")
+                time.sleep(0.4)
+
+        if not all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in expected_files.values()):
+            st = read_status_file()
+            err_msg = st.get("error") if st else "FreeCAD did not produce all 3 output files (.FCStd, .step, .stl)."
+            raise HTTPException(422, err_msg)
+
+        st = read_status_file() or {}
+        return {
+            "status": "success",
+            "message": "All 3 CAD files (.FCStd, .step, .stl) generated in Output Folder",
+            "design_name": unique_name,
+            "mode": payload.get("mode", "parametric"),
+            "shape": payload.get("shape", "custom"),
+            "dimensions": payload.get("dimensions"),
+            "output_folder": OUTPUT_FOLDER,
+            "files": expected_files,
+            "download_urls": {
+                "FCStd": f"/files/{unique_name}.FCStd",
+                "STEP": f"/files/{unique_name}.step",
+                "STL": f"/files/{unique_name}.stl",
+            },
+            "zip_url": f"/outputs/{unique_name}/zip",
+            "preview_url": f"/models/{unique_name}.stl",
+            "metrics": st.get("metrics"),
+        }
+
+
+def build_prompt_contents(prompt: str, current_design: Optional[dict], force_mode: str, image_bytes: Optional[bytes] = None, mime_type: Optional[str] = None):
+    mode_hint = ""
+    if force_mode == "parametric":
+        mode_hint = "\nMODE REQUIREMENT: You MUST return mode='parametric' JSON.\n"
+    elif force_mode == "freecad_script":
+        mode_hint = "\nMODE REQUIREMENT: You MUST return mode='freecad_script' JSON with build_model().\n"
+
+    edit_ctx = ""
+    if current_design:
+        edit_ctx = (
+            "\nCURRENT EXISTING DESIGN (modify/extend this design according to the user's request while keeping existing features unless asked to remove/change them):\n"
+            + json.dumps(current_design, indent=2)
+            + "\n"
+        )
+
+    text_prompt = f"{HYBRID_CAD_INSTRUCTION}{mode_hint}{edit_ctx}\nUSER REQUEST:\n{prompt}"
+    if image_bytes:
+        return [
+            genai_types.Part.from_text(text=text_prompt),
+            genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/png"),
+        ]
+    return text_prompt
+
+
+def run_ai_cad_with_repair(contents, model_name: str, auto_generate: bool = True) -> dict:
+    result = call_gemini_cad(contents, model_name)
+    if result.get("status") == "needs_clarification":
+        questions = result.get("questions") or ["Please provide a few more details about the part you want."]
+        return {"status": "needs_clarification", "questions": questions, "design": None}
+
+    if result.get("status") != "success" or not isinstance(result.get("design"), dict):
+        raise HTTPException(502, "Gemini response did not match expected CAD JSON format.")
+
+    design_notes = result.get("design_notes", "")
+    raw_design = result["design"]
+    repair_log = []
+
+    max_repairs = 2 if auto_generate else 1
+    last_error = ""
+    validated_design = None
+
+    for attempt in range(max_repairs + 1):
+        try:
+            validated_design = validate_and_dump_design(raw_design, 422)
+            if not auto_generate:
+                return {
+                    "status": "success",
+                    "message": "Design interpreted and validated.",
+                    "design_notes": design_notes,
+                    "questions": [],
+                    "design": validated_design,
+                    "repair_log": repair_log,
+                }
+            cad_result = _run_freecad_once(validated_design)
+            cad_result["design"] = validated_design
+            cad_result["design_notes"] = design_notes
+            cad_result["repair_log"] = repair_log
+            return cad_result
+        except HTTPException as exc:
+            last_error = str(exc.detail)
+        except Exception as exc:
+            last_error = str(exc)
+
+        if attempt >= max_repairs:
+            raise HTTPException(422, f"CAD build failed after {attempt + 1} attempt(s): {last_error}")
+
+        repair_log.append(f"Attempt {attempt + 1} error: {last_error}")
+        repair_prompt = (
+            f"{HYBRID_CAD_INSTRUCTION}\n"
+            f"The previous CAD design failed validation/FreeCAD execution with this exact error:\n"
+            f"ERROR: {last_error}\n\n"
+            f"PREVIOUS DESIGN JSON:\n{json.dumps(raw_design, indent=2)}\n\n"
+            f"Fix the geometry, coordinates, fillet/chamfer clearances, or FreeCAD script so it builds cleanly as 1 valid connected solid in mm. Return ONLY raw JSON."
+        )
+        repaired = call_gemini_cad(repair_prompt, model_name)
+        if repaired.get("status") != "success" or not isinstance(repaired.get("design"), dict):
+            raise HTTPException(422, f"Auto-repair failed. Original error: {last_error}")
+        raw_design = repaired["design"]
+        if repaired.get("design_notes"):
+            design_notes = repaired["design_notes"]
+
+    raise HTTPException(500, "Unexpected CAD generation failure.")
+
+
+# ---------- ROUTES ----------
+def _serve_studio_html():
+    html_path = os.path.join(BASE_DIR, "frontend", "index_gemini.html")
+    if not os.path.isfile(html_path):
+        raise HTTPException(404, "frontend/index_gemini.html not found")
+    with open(html_path, "r", encoding="utf-8") as f:
+        return HTMLResponse(f.read())
+
+
+@app.get("/", dependencies=[Depends(require_auth)])
+def root_app():
+    return _serve_studio_html()
+
+
+@app.get("/api")
+def home():
+    return {
+        "message": "AI CAD Studio Pro Backend is running",
+        "status": "success",
+        "tunnel_mode": TUNNEL_MODE,
+        "public_mode": PUBLIC_MODE,
+        "output_folder": OUTPUT_FOLDER,
+    }
+
+
+@app.get("/health")
+def health():
+    fc_cmd_ok = os.path.isfile(FREECAD_CMD) or bool(shutil.which(FREECAD_CMD))
+    return {
+        "status": "healthy",
+        "tunnel_mode": TUNNEL_MODE,
+        "public_mode": PUBLIC_MODE,
+        "allow_delete": ALLOW_DELETE,
+        "output_folder": OUTPUT_FOLDER,
+        "freecad_cmd_found": fc_cmd_ok,
+        "freecad_exe_found": os.path.isfile(FREECAD_EXE) or bool(shutil.which(FREECAD_EXE)),
+        "macro_found": os.path.isfile(MACRO_FILE),
+        "gemini_configured": gemini_client is not None,
+        "default_model": DEFAULT_GEMINI_MODEL,
+        "available_models": ALLOWED_MODELS,
+    }
+
+
+@app.get("/manifest.webmanifest")
+def pwa_manifest():
+    manifest = {
+        "name": "AI CAD Studio Pro",
+        "short_name": "CAD Studio",
+        "description": "Prompt-to-3D CAD Generator exporting FCStd, STEP, and STL.",
+        "start_url": "/app",
+        "display": "standalone",
+        "background_color": "#0b1120",
+        "theme_color": "#2563eb",
+        "icons": [
+            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
+        ],
+    }
+    return JSONResponse(manifest, media_type="application/manifest+json")
+
+
+@app.get("/icon.svg")
+def pwa_icon():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+        '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#2563eb"/><stop offset="100%" stop-color="#7c3aed"/>'
+        '</linearGradient></defs>'
+        '<rect width="128" height="128" rx="26" fill="#0b1120"/>'
+        '<rect x="10" y="10" width="108" height="108" rx="20" fill="url(#g)" opacity="0.18" stroke="#3b82f6" stroke-width="3"/>'
+        '<polygon points="64,22 102,44 102,84 64,106 26,84 26,44" fill="none" stroke="#60a5fa" stroke-width="5" stroke-linejoin="round"/>'
+        '<polyline points="26,44 64,66 102,44" fill="none" stroke="#a78bfa" stroke-width="5" stroke-linejoin="round"/>'
+        '<line x1="64" y1="66" x2="64" y2="106" stroke="#a78bfa" stroke-width="5"/>'
+        '</svg>'
+    )
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+@app.get("/sw.js")
+def pwa_sw():
+    js = (
+        "self.addEventListener('install', () => self.skipWaiting());\n"
+        "self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));\n"
+        "self.addEventListener('fetch', () => {});\n"
+    )
+    return Response(content=js, media_type="application/javascript")
+
+
+@app.get("/app", dependencies=[Depends(require_auth)])
+def serve_app():
+    return _serve_studio_html()
+
+
+@app.post("/prompt-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
+def prompt_to_cad(request: DesignPrompt):
+    model_name = resolve_model(request.model)
+    contents = build_prompt_contents(
+        request.prompt,
+        request.current_design,
+        request.force_mode or "auto",
+    )
+    return run_ai_cad_with_repair(contents, model_name, auto_generate=True)
+
+
+@app.post("/prompt-image-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
+async def prompt_image_to_cad(
+    file: UploadFile = File(...),
+    prompt: str = Form(default=""),
+    model: Optional[str] = Form(default=None),
+    force_mode: str = Form(default="auto"),
+    current_design_json: Optional[str] = Form(default=None),
+):
+    mime_type = file.content_type or "image/png"
+    if not mime_type.startswith("image/"):
+        raise HTTPException(400, "Only image files are supported (PNG, JPEG, WebP).")
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(400, "Image file is empty.")
+    if len(image_bytes) > 10_000_000:
+        raise HTTPException(400, "Image too large. Maximum 10 MB.")
+
+    current_design = None
+    if current_design_json and current_design_json.strip():
+        try:
+            current_design = json.loads(current_design_json)
+        except json.JSONDecodeError:
+            current_design = None
+
+    user_text = prompt.strip() or "Analyze this reference image and generate an accurate 3D CAD model with realistic dimensions in mm."
+    contents = build_prompt_contents(user_text, current_design, force_mode, image_bytes=image_bytes, mime_type=mime_type)
+    return run_ai_cad_with_repair(contents, resolve_model(model), auto_generate=True)
+
+
+@app.post("/interpret-design", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
+def interpret_design(request: DesignPrompt):
+    model_name = resolve_model(request.model)
+    contents = build_prompt_contents(
+        request.prompt,
+        request.current_design,
+        request.force_mode or "auto",
+    )
+    return run_ai_cad_with_repair(contents, model_name, auto_generate=False)
+
+
+@app.post("/interpret-image", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
+async def interpret_image(
+    file: UploadFile = File(...),
+    prompt: str = Form(default=""),
+    model: Optional[str] = Form(default=None),
+):
+    mime_type = file.content_type or "image/png"
+    if not mime_type.startswith("image/"):
+        raise HTTPException(400, "Only image files are supported (PNG, JPEG, WebP).")
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(400, "Image file is empty.")
+    if len(image_bytes) > 10_000_000:
+        raise HTTPException(400, "Image too large. Maximum 10 MB.")
+
+    user_text = prompt.strip() or "Analyze all visible geometry from this image and generate CAD JSON."
+    contents = build_prompt_contents(user_text, None, "auto", image_bytes=image_bytes, mime_type=mime_type)
+    return run_ai_cad_with_repair(contents, resolve_model(model), auto_generate=False)
+
+
+@app.post("/generate-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
+def generate_cad_endpoint(design: dict):
+    validated = validate_and_dump_design(design, 400)
+    res = _run_freecad_once(validated)
+    res["design"] = validated
+    return res
+
+
+@app.post("/create-box", dependencies=[Depends(require_auth)])
+def create_box(design: BoxDesign):
+    cad_data = CADDesign(
+        design_name=design.design_name,
+        shape="box",
+        dimensions={"length": design.length, "width": design.width, "height": design.height},
+    ).model_dump()
+    return _run_freecad_once(cad_data)
+
+
+@app.get("/outputs", dependencies=[Depends(require_auth)])
+def list_outputs():
+    if not os.path.isdir(OUTPUT_FOLDER):
+        return {"output_folder": OUTPUT_FOLDER, "items": []}
+
+    grouped = {}
+    for entry in os.scandir(OUTPUT_FOLDER):
+        if not entry.is_file():
+            continue
+        stem, ext = os.path.splitext(entry.name)
+        ext_l = ext.lower()
+        if ext_l not in (".fcstd", ".step", ".stl"):
+            continue
+        stat = entry.stat()
+        item = grouped.setdefault(
+            stem,
+            {
+                "design_name": stem,
+                "updated_at": stat.st_mtime,
+                "formats": {},
+                "download_urls": {},
+                "preview_url": None,
+                "zip_url": f"/outputs/{stem}/zip",
+            },
+        )
+        item["updated_at"] = max(item["updated_at"], stat.st_mtime)
+        fmt_key = "FCStd" if ext_l == ".fcstd" else ("STEP" if ext_l == ".step" else "STL")
+        item["formats"][fmt_key] = {"filename": entry.name, "size_bytes": stat.st_size}
+        item["download_urls"][fmt_key] = f"/files/{entry.name}"
+        if fmt_key == "STL":
+            item["preview_url"] = f"/models/{entry.name}"
+
+    items = sorted(grouped.values(), key=lambda x: x["updated_at"], reverse=True)
+    for it in items:
+        it["updated_iso"] = datetime.fromtimestamp(it["updated_at"]).strftime("%Y-%m-%d %H:%M:%S")
+        it["has_all_3"] = all(k in it["formats"] for k in ("FCStd", "STEP", "STL"))
+
+    return {"output_folder": OUTPUT_FOLDER, "items": items}
+
+
+@app.get("/outputs/{design_name}/zip", dependencies=[Depends(require_auth)])
+def download_output_zip(design_name: str):
+    if os.path.basename(design_name) != design_name or not re.match(r"^[A-Za-z0-9_.-]+$", design_name):
+        raise HTTPException(400, "Invalid design name")
+
+    output_real = os.path.realpath(OUTPUT_FOLDER)
+    exts = [".FCStd", ".step", ".stl"]
+    found_paths = []
+    for ext in exts:
+        p = os.path.realpath(os.path.join(OUTPUT_FOLDER, design_name + ext))
+        if os.path.commonpath([output_real, p]) == output_real and os.path.isfile(p):
+            found_paths.append((design_name + ext, p))
+
+    if not found_paths:
+        raise HTTPException(404, "No CAD files found for this design")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for arcname, full_path in found_paths:
+            zf.write(full_path, arcname=arcname)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{design_name}.zip"'},
+    )
+
+
+@app.delete("/outputs/{design_name}", dependencies=[Depends(require_auth)])
+def delete_output_design(design_name: str):
+    if not ALLOW_DELETE:
+        raise HTTPException(403, "Deleting saved outputs is disabled in public mode.")
+    if os.path.basename(design_name) != design_name or not re.match(r"^[A-Za-z0-9_.-]+$", design_name):
+        raise HTTPException(400, "Invalid design name")
+    output_real = os.path.realpath(OUTPUT_FOLDER)
+    deleted = []
+    for ext in (".FCStd", ".step", ".stl"):
+        p = os.path.realpath(os.path.join(OUTPUT_FOLDER, design_name + ext))
+        if os.path.commonpath([output_real, p]) == output_real and os.path.isfile(p):
+            os.remove(p)
+            deleted.append(design_name + ext)
+    if not deleted:
+        raise HTTPException(404, "Design files not found")
+    return {"status": "deleted", "deleted_files": deleted}
+
+
+@app.get("/models/{filename}", dependencies=[Depends(require_auth)])
+def get_stl_model(filename: str):
+    if not filename.lower().endswith(".stl") or os.path.basename(filename) != filename:
+        raise HTTPException(400, "Invalid STL filename")
+    file_path = os.path.realpath(os.path.join(OUTPUT_FOLDER, filename))
+    output_path = os.path.realpath(OUTPUT_FOLDER)
+    if os.path.commonpath([output_path, file_path]) != output_path:
+        raise HTTPException(400, "Invalid file path")
+    if not os.path.isfile(file_path):
+        raise HTTPException(404, "STL model not found")
+    return FileResponse(file_path, media_type="model/stl", filename=filename)
+
+
+@app.get("/files/{filename}", dependencies=[Depends(require_auth)])
+def download_cad_file(filename: str):
+    allowed_extensions = {
+        ".fcstd": "application/octet-stream",
+        ".step": "application/step",
+        ".stl": "model/stl",
+    }
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in allowed_extensions or os.path.basename(filename) != filename:
+        raise HTTPException(400, "Unsupported or invalid filename")
+    file_path = os.path.realpath(os.path.join(OUTPUT_FOLDER, filename))
+    output_path = os.path.realpath(OUTPUT_FOLDER)
+    if os.path.commonpath([output_path, file_path]) != output_path:
+        raise HTTPException(400, "Invalid file path")
+    if not os.path.isfile(file_path):
+        raise HTTPException(404, "CAD file not found")
+    return FileResponse(file_path, media_type=allowed_extensions[ext], filename=filename)

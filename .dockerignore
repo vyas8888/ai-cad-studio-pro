@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+*_backup*.py
+*_old.py
+frontend/*backup*.html
+frontend/*Copy.html
+cad_data/
+.git/
