@@ -106,9 +106,11 @@ FREECAD_EXE = os.getenv(
     "FREECAD_EXE",
     r"C:\Users\Alok\Downloads\FreeCAD 26.3\bin\freecad.exe" if IS_WINDOWS else _detected_fc_cmd,
 )
+_macro_sub = os.path.join(BASE_DIR, "macros", "Dynamic_CAD_Generator.FCMacro")
+_macro_flat = os.path.join(BASE_DIR, "Dynamic_CAD_Generator.FCMacro")
 MACRO_FILE = os.getenv(
     "MACRO_FILE",
-    os.path.join(BASE_DIR, "macros", "Dynamic_CAD_Generator.FCMacro"),
+    _macro_sub if os.path.isfile(_macro_sub) else _macro_flat,
 )
 FALLBACK_MACRO_FILE = (
     r"C:\Users\Alok\AppData\Roaming\FreeCAD"
@@ -653,7 +655,6 @@ def call_gemini_cad(contents, model_name: str) -> dict:
     try:
         return json.loads(response.text)
     except json.JSONDecodeError:
-        # Strip accidental markdown fences if present
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.text.strip(), flags=re.IGNORECASE)
         try:
             return json.loads(cleaned)
@@ -707,7 +708,6 @@ def _run_freecad_once(cad_data: dict) -> dict:
         env["CAD_OUTPUT_FOLDER"] = OUTPUT_FOLDER
         env["CAD_STATUS_FILE"] = STATUS_FILE
 
-        # Prefer headless freecadcmd (fast, no GUI popup)
         fc_cmd_resolved = FREECAD_CMD if os.path.isfile(FREECAD_CMD) else shutil.which(FREECAD_CMD)
         if fc_cmd_resolved:
             try:
@@ -864,9 +864,11 @@ def run_ai_cad_with_repair(contents, model_name: str, auto_generate: bool = True
 
 # ---------- ROUTES ----------
 def _serve_studio_html():
-    html_path = os.path.join(BASE_DIR, "frontend", "index_gemini.html")
+    html_sub = os.path.join(BASE_DIR, "frontend", "index_gemini.html")
+    html_flat = os.path.join(BASE_DIR, "index_gemini.html")
+    html_path = html_sub if os.path.isfile(html_sub) else html_flat
     if not os.path.isfile(html_path):
-        raise HTTPException(404, "frontend/index_gemini.html not found")
+        raise HTTPException(404, "index_gemini.html not found")
     with open(html_path, "r", encoding="utf-8") as f:
         return HTMLResponse(f.read())
 
