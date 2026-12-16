@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -16,22 +16,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     python3-pip \
     freecad \
-    freecad-python3 \
     libgl1 \
     libglu1-mesa \
     libxrender1 \
     libxi6 \
     libxext6 \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && if [ ! -x /usr/bin/freecadcmd ] && [ -x /usr/lib/freecad/bin/freecadcmd-python3 ]; then ln -sf /usr/lib/freecad/bin/freecadcmd-python3 /usr/local/bin/freecadcmd; fi
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY requirements.txt .
 RUN pip3 install --no-cache-dir --break-system-packages -r requirements.txt
 
-COPY . .
+COPY main.py .
+COPY macros ./macros
+COPY frontend ./frontend
 
 RUN mkdir -p /app/cad_data/Dynamic_Output && chmod -R 777 /app/cad_data && chmod -R a+rX /app
 

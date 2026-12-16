@@ -655,6 +655,7 @@ def call_gemini_cad(contents, model_name: str) -> dict:
     try:
         return json.loads(response.text)
     except json.JSONDecodeError:
+        # Strip accidental markdown fences if present
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.text.strip(), flags=re.IGNORECASE)
         try:
             return json.loads(cleaned)
@@ -708,6 +709,7 @@ def _run_freecad_once(cad_data: dict) -> dict:
         env["CAD_OUTPUT_FOLDER"] = OUTPUT_FOLDER
         env["CAD_STATUS_FILE"] = STATUS_FILE
 
+        # Prefer headless freecadcmd (fast, no GUI popup)
         fc_cmd_resolved = FREECAD_CMD if os.path.isfile(FREECAD_CMD) else shutil.which(FREECAD_CMD)
         if fc_cmd_resolved:
             try:
@@ -910,13 +912,13 @@ def health():
 @app.get("/manifest.webmanifest")
 def pwa_manifest():
     manifest = {
-        "name": "AI CAD Studio Pro",
-        "short_name": "CAD Studio",
-        "description": "Prompt-to-3D CAD Generator exporting FCStd, STEP, and STL.",
+        "name": "PULSE AI CAD Studio Pro",
+        "short_name": "PULSE CAD",
+        "description": "PULSE Prompt-to-3D CAD Generator exporting FCStd, STEP, and STL.",
         "start_url": "/app",
         "display": "standalone",
         "background_color": "#0b1120",
-        "theme_color": "#2563eb",
+        "theme_color": "#00205b",
         "icons": [
             {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
         ],
@@ -928,14 +930,10 @@ def pwa_manifest():
 def pwa_icon():
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
-        '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-        '<stop offset="0%" stop-color="#2563eb"/><stop offset="100%" stop-color="#7c3aed"/>'
-        '</linearGradient></defs>'
-        '<rect width="128" height="128" rx="26" fill="#0b1120"/>'
-        '<rect x="10" y="10" width="108" height="108" rx="20" fill="url(#g)" opacity="0.18" stroke="#3b82f6" stroke-width="3"/>'
-        '<polygon points="64,22 102,44 102,84 64,106 26,84 26,44" fill="none" stroke="#60a5fa" stroke-width="5" stroke-linejoin="round"/>'
-        '<polyline points="26,44 64,66 102,44" fill="none" stroke="#a78bfa" stroke-width="5" stroke-linejoin="round"/>'
-        '<line x1="64" y1="66" x2="64" y2="106" stroke="#a78bfa" stroke-width="5"/>'
+        '<rect width="128" height="128" rx="26" fill="#ffffff"/>'
+        '<rect x="6" y="6" width="116" height="116" rx="22" fill="none" stroke="#00205b" stroke-width="4"/>'
+        '<polygon points="64,20 100,40 100,82 64,104 28,82 28,40" fill="none" stroke="#00205b" stroke-width="5" stroke-linejoin="round"/>'
+        '<polyline points="20,64 42,64 50,46 58,82 66,38 74,78 82,56 88,64 108,64" fill="none" stroke="#ff6b00" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>'
         '</svg>'
     )
     return Response(content=svg, media_type="image/svg+xml")
