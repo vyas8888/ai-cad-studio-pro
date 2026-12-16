@@ -33,7 +33,7 @@ COPY main.py .
 COPY macros ./macros
 COPY frontend ./frontend
 
-RUN mkdir -p /app/cad_data/Dynamic_Output
+RUN mkdir -p /app/cad_data/Dynamic_Output && chmod -R 777 /app/cad_data && chmod -R a+rX /app
 
 EXPOSE 8000
 
