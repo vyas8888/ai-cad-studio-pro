@@ -1,0 +1,1452 @@
+import FreeCAD as App
+import Part
+import Mesh
+import json
+import os
+import math
+import traceback
+
+BASE_FOLDER = os.environ.get("CAD_BASE_FOLDER", r"C:\Users\Alok\Desktop\Cad-project")
+INPUT_FILE = os.environ.get("CAD_INPUT_FILE", os.path.join(BASE_FOLDER, "design_input.json"))
+OUTPUT_FOLDER = os.environ.get("CAD_OUTPUT_FOLDER", os.path.join(BASE_FOLDER, "Dynamic_Output"))
+STATUS_FILE = os.environ.get("CAD_STATUS_FILE", os.path.join(BASE_FOLDER, "last_generation_status.json"))
+
+TOL = 1e-6
+MAX_PATTERN_INSTANCES = 200
+MAX_THREAD_GROOVES = 40
+
+
+def log(message):
+    print("[CAD GENERATOR] " + str(message))
+
+
+def write_status(status, design_name="", error="", metrics=None):
+    try:
+        os.makedirs(os.path.dirname(STATUS_FILE) or BASE_FOLDER, exist_ok=True)
+        payload = {"status": status, "design_name": design_name, "error": error}
+        if metrics is not None:
+            payload["metrics"] = metrics
+        with open(STATUS_FILE, "w", encoding="utf-8") as sf:
+            json.dump(payload, sf, indent=2)
+    except Exception as exc:
+        log("Could not write status file: " + str(exc))
+
+
+def ensure_positive_volume(shape_obj):
+    if not shape_obj.isNull() and shape_obj.Volume < 0:
+        shape_obj = shape_obj.copy()
+        shape_obj.reverse()
+    return shape_obj
+
+
+def get_num(data, key, default=None):
+    value = data.get(key, default)
+    if value is None:
+        raise ValueError("Missing required numeric value: " + key)
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Value '{}' must be a finite number.".format(key))
+    return number
+
+
+def get_opt_num(data, key, default=None):
+    value = data.get(key, default)
+    if value is None or value == "":
+        return default
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Value '{}' must be a finite number.".format(key))
+    return number
+
+
+def signed_area_2d(pts):
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    total = 0.0
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        total += x1 * y2 - x2 * y1
+    return 0.5 * total
+
+
+def axis_frame(axis, direction="+"):
+    sign = 1.0 if str(direction).strip() != "-" else -1.0
+    if axis == "z":
+        return App.Vector(0, 0, sign), App.Vector(1, 0, 0)
+    if axis == "y":
+        return App.Vector(0, sign, 0), App.Vector(1, 0, 0)
+    if axis == "x":
+        return App.Vector(sign, 0, 0), App.Vector(0, 1, 0)
+    raise ValueError("Unsupported axis '{}'. Use x, y, or z.".format(axis))
+
+
+def dedupe_vectors(vecs, tol=TOL):
+    out = []
+    for v in vecs:
+        if not out or (v - out[-1]).Length > tol:
+            out.append(v)
+    return out
+
+
+def rect_to_3d(rect, w, axis):
+    u0, u1, v0, v1 = rect
+    if axis == "z":
+        return [
+            App.Vector(u0, v0, w), App.Vector(u1, v0, w),
+            App.Vector(u1, v1, w), App.Vector(u0, v1, w),
+        ]
+    if axis == "y":
+        return [
+            App.Vector(u0, w, v0), App.Vector(u1, w, v0),
+            App.Vector(u1, w, v1), App.Vector(u0, w, v1),
+        ]
+    return [
+        App.Vector(w, u0, v0), App.Vector(w, u1, v0),
+        App.Vector(w, u1, v1), App.Vector(w, u0, v1),
+    ]
+
+
+def plane_from_pts(name, p0, p1, p2):
+    normal = (p1 - p0).cross(p2 - p0)
+    if normal.Length <= TOL:
+        raise ValueError("Degenerate face plane while constructing '{}'.".format(name))
+    normal.normalize()
+    return {"name": name, "point": p0, "normal": normal}
+
+
+def make_box_prism(end0_rect, end1_rect, axis, w0, w1):
+    p0 = rect_to_3d(end0_rect, w0, axis)
+    p1 = rect_to_3d(end1_rect, w1, axis)
+    is_straight = all(abs(end0_rect[i] - end1_rect[i]) <= TOL for i in range(4))
+
+    if is_straight and axis == "z":
+        solid = Part.makeBox(
+            end0_rect[1] - end0_rect[0],
+            end0_rect[3] - end0_rect[2],
+            w1 - w0,
+            App.Vector(end0_rect[0], end0_rect[2], w0)
+        )
+    else:
+        quads = [
+            [p0[0], p0[3], p0[2], p0[1]],
+            [p1[0], p1[1], p1[2], p1[3]],
+            [p0[0], p0[1], p1[1], p1[0]],
+            [p0[1], p0[2], p1[2], p1[1]],
+            [p0[2], p0[3], p1[3], p1[2]],
+            [p0[3], p0[0], p1[0], p1[3]],
+        ]
+        try:
+            faces = [Part.Face(Part.makePolygon(q + [q[0]])) for q in quads]
+            solid = ensure_positive_volume(Part.makeSolid(Part.makeShell(faces)))
+            if not solid.isValid():
+                raise RuntimeError("Fallback to loft")
+        except Exception:
+            wire0 = Part.makePolygon(p0 + [p0[0]])
+            wire1 = Part.makePolygon(p1 + [p1[0]])
+            solid = ensure_positive_volume(Part.makeLoft([wire0, wire1], True, True))
+
+    if axis == "z":
+        planes = [
+            plane_from_pts("bottom", p0[0], p0[1], p0[2]),
+            plane_from_pts("top", p1[0], p1[1], p1[2]),
+            plane_from_pts("front", p0[0], p0[1], p1[1]),
+            plane_from_pts("right", p0[1], p0[2], p1[2]),
+            plane_from_pts("back", p0[2], p0[3], p1[3]),
+            plane_from_pts("left", p0[3], p0[0], p1[0]),
+        ]
+    elif axis == "y":
+        planes = [
+            plane_from_pts("front", p0[0], p0[1], p0[2]),
+            plane_from_pts("back", p1[0], p1[1], p1[2]),
+            plane_from_pts("bottom", p0[0], p0[1], p1[1]),
+            plane_from_pts("right", p0[1], p0[2], p1[2]),
+            plane_from_pts("top", p0[2], p0[3], p1[3]),
+            plane_from_pts("left", p0[3], p0[0], p1[0]),
+        ]
+    else:
+        planes = [
+            plane_from_pts("left", p0[0], p0[1], p0[2]),
+            plane_from_pts("right", p1[0], p1[1], p1[2]),
+            plane_from_pts("front", p0[0], p0[1], p1[1]),
+            plane_from_pts("top", p0[1], p0[2], p1[2]),
+            plane_from_pts("back", p0[2], p0[3], p1[3]),
+            plane_from_pts("bottom", p0[3], p0[0], p1[0]),
+        ]
+    return solid, planes
+
+
+def lerp_rect(r0, r1, t):
+    return tuple(r0[i] + (r1[i] - r0[i]) * t for i in range(4))
+
+
+def is_straight_edge(edge, tol=1e-4):
+    if len(edge.Vertexes) != 2:
+        return False
+    if hasattr(edge.Curve, "Direction"):
+        return True
+    if hasattr(edge.Curve, "Radius"):
+        return False
+    chord = (edge.Vertexes[1].Point - edge.Vertexes[0].Point).Length
+    return chord > tol and abs(edge.Length - chord) <= tol
+
+
+def point_on_plane(pt, plane, tol=1e-4):
+    return abs((pt - plane["point"]).dot(plane["normal"])) <= tol
+
+
+def is_edge_on_plane(edge, plane, tol=1e-4):
+    p_first = edge.valueAt(edge.FirstParameter)
+    p_mid = edge.valueAt(0.5 * (edge.FirstParameter + edge.LastParameter))
+    p_last = edge.valueAt(edge.LastParameter)
+    return (
+        point_on_plane(p_first, plane, tol)
+        and point_on_plane(p_mid, plane, tol)
+        and point_on_plane(p_last, plane, tol)
+    )
+
+
+def get_box_outer_edges(shape_obj, planes, target, shell_enabled, open_face, fillet_radius=0.0, include_corner_arcs=False, tol=1e-4):
+    plane_map = {p["name"]: p for p in planes}
+    skip_face = open_face if (shell_enabled and open_face != "none" and target != "open_rim") else None
+
+    if target == "open_rim" and (not shell_enabled or open_face == "none"):
+        raise ValueError("target='open_rim' requires shell enabled with an open_face other than 'none'.")
+
+    selected = []
+    for edge in shape_obj.Edges:
+        if edge.Length <= tol or not is_straight_edge(edge):
+            continue
+        on_planes = [p["name"] for p in planes if is_edge_on_plane(edge, p, tol)]
+        if len(on_planes) < 2:
+            continue
+        if skip_face and skip_face in on_planes:
+            continue
+
+        matches = False
+        if target == "outer":
+            matches = True
+        elif target == "top":
+            matches = ("top" in on_planes)
+        elif target == "bottom":
+            matches = ("bottom" in on_planes)
+        elif target == "vertical":
+            matches = ("top" not in on_planes and "bottom" not in on_planes)
+        elif target == "open_rim":
+            matches = (open_face in on_planes)
+        else:
+            raise ValueError("Unsupported edge target '{}'.".format(target))
+
+        if matches:
+            selected.append(edge)
+
+    if include_corner_arcs and target in ("top", "bottom", "open_rim") and fillet_radius > 0:
+        face_name = open_face if target == "open_rim" else target
+        target_plane = plane_map.get(face_name)
+        if target_plane:
+            max_arc_len = 2.0 * math.pi * fillet_radius * 1.1 + 0.5
+            changed = True
+            while changed:
+                changed = False
+                for edge in shape_obj.Edges:
+                    if edge.Length <= tol or edge.Length > max_arc_len:
+                        continue
+                    if is_straight_edge(edge):
+                        continue
+                    if any(edge.isSame(existing) for existing in selected):
+                        continue
+                    if not is_edge_on_plane(edge, target_plane, tol):
+                        continue
+                    touches = any(
+                        (v.Point - sv.Point).Length <= 1e-3
+                        for v in edge.Vertexes
+                        for se in selected
+                        for sv in se.Vertexes
+                    )
+                    if touches:
+                        selected.append(edge)
+                        changed = True
+    return selected
+
+
+def parse_draft(features, shape_type):
+    raw = features.get("draft")
+    default_face = "front" if shape_type == "box" else "bottom"
+    if not raw:
+        return False, 0.0, default_face
+    if not isinstance(raw, dict):
+        raise ValueError("Draft settings must be a JSON object.")
+    if not raw.get("enabled", True):
+        return False, 0.0, default_face
+    angle = get_num(raw, "angle", 2.0)
+    if angle <= 0 or angle >= 45:
+        raise ValueError("Draft angle must be between 0 and 45 degrees.")
+    neutral = str(raw.get("neutral_face", default_face)).strip().lower()
+    allowed = {"bottom", "top", "front", "back"} if shape_type == "box" else {"bottom", "top"}
+    if neutral not in allowed:
+        raise ValueError("Unsupported draft neutral_face '{}' for {}.".format(neutral, shape_type))
+    return True, angle, neutral
+
+
+def parse_taper(features, shape_type):
+    raw = features.get("taper")
+    if not raw:
+        return False, 1.0, "z"
+    if not isinstance(raw, dict):
+        raise ValueError("Taper settings must be a JSON object.")
+    if not raw.get("enabled", True):
+        return False, 1.0, "z"
+    scale = get_num(raw, "scale", 0.85)
+    if scale < 0.1 or scale > 3.0:
+        raise ValueError("Taper scale must be between 0.1 and 3.0.")
+    axis = str(raw.get("axis", "z")).strip().lower()
+    allowed = {"x", "y", "z"} if shape_type == "box" else {"z"}
+    if axis not in allowed:
+        raise ValueError("Unsupported taper axis '{}' for {}.".format(axis, shape_type))
+    return True, scale, axis
+
+
+def parse_shell(features, shape_type):
+    raw = features.get("shell")
+    default_face = "back" if shape_type == "box" else "top"
+    if not raw:
+        return False, 0.0, default_face
+    if not isinstance(raw, dict):
+        raise ValueError("Shell settings must be a JSON object.")
+    if not raw.get("enabled", True):
+        return False, 0.0, default_face
+    wall = get_num(raw, "wall_thickness")
+    open_face = str(raw.get("open_face", default_face)).strip().lower()
+    if wall <= 0:
+        raise ValueError("Shell wall_thickness must be positive.")
+    return True, wall, open_face
+
+
+def parse_fillet(features):
+    raw = features.get("fillet")
+    if not raw:
+        return False, 0.0, "outer"
+    if not isinstance(raw, dict):
+        raise ValueError("Fillet settings must be a JSON object.")
+    if not raw.get("enabled", True):
+        return False, 0.0, "outer"
+    radius = get_num(raw, "radius", 2.0)
+    target = str(raw.get("target", "outer")).strip().lower()
+    if radius <= 0:
+        raise ValueError("Fillet radius must be positive.")
+    if target not in {"outer", "vertical", "top", "bottom"}:
+        raise ValueError("Unsupported fillet target '{}'.".format(target))
+    return True, radius, target
+
+
+def parse_chamfer(features):
+    raw = features.get("chamfer")
+    if not raw:
+        return False, 0.0, "open_rim"
+    if not isinstance(raw, dict):
+        raise ValueError("Chamfer settings must be a JSON object.")
+    if not raw.get("enabled", True):
+        return False, 0.0, "open_rim"
+    distance = get_num(raw, "distance", 1.0)
+    target = str(raw.get("target", "outer")).strip().lower()
+    if distance <= 0:
+        raise ValueError("Chamfer distance must be positive.")
+    if target not in {"outer", "vertical", "top", "bottom", "open_rim"}:
+        raise ValueError("Unsupported chamfer target '{}'.".format(target))
+    return True, distance, target
+
+
+def make_base_with_modifier(data, draft_cfg, taper_cfg):
+    shape_type = str(data.get("shape", "box")).strip().lower()
+    dimensions = data.get("dimensions", {})
+    draft_on, draft_angle, draft_neutral = draft_cfg
+    taper_on, taper_scale, taper_axis = taper_cfg
+
+    if draft_on and taper_on:
+        raise ValueError("Enable either Draft or Taper on the base solid, not both.")
+
+    if shape_type == "box":
+        length = get_num(dimensions, "length")
+        width = get_num(dimensions, "width")
+        height = get_num(dimensions, "height")
+        if min(length, width, height) <= 0:
+            raise ValueError("Box dimensions must be positive.")
+        dims = {"length": length, "width": width, "height": height}
+
+        if not draft_on and not taper_on:
+            end0 = (0.0, length, 0.0, width)
+            shape, planes = make_box_prism(end0, end0, "z", 0.0, height)
+            meta = {"axis": "z", "end0": end0, "end1": end0, "w0": 0.0, "w1": height, "modified": False, "planes": planes, "front_sloped": False}
+            log("Created box: {} x {} x {} mm".format(length, width, height))
+            return shape, dims, meta
+
+        if draft_on:
+            t_ang = math.tan(math.radians(draft_angle))
+            if draft_neutral in ("bottom", "top"):
+                offset = height * t_ang
+                if 2.0 * offset >= min(length, width) - 0.5:
+                    raise ValueError("Draft angle ({} deg) is too steep for box height.".format(draft_angle))
+                full = (0.0, length, 0.0, width)
+                shrunk = (offset, length - offset, offset, width - offset)
+                end0, end1 = (full, shrunk) if draft_neutral == "bottom" else (shrunk, full)
+                axis, span, front_sloped = "z", height, True
+            else:
+                offset = width * t_ang
+                if 2.0 * offset >= min(length, height) - 0.5:
+                    raise ValueError("Draft angle ({} deg) is too steep for box width.".format(draft_angle))
+                full = (0.0, length, 0.0, height)
+                shrunk = (offset, length - offset, offset, height - offset)
+                end0, end1 = (full, shrunk) if draft_neutral == "front" else (shrunk, full)
+                axis, span, front_sloped = "y", width, (draft_neutral == "back")
+            shape, planes = make_box_prism(end0, end1, axis, 0.0, span)
+            meta = {"axis": axis, "end0": end0, "end1": end1, "w0": 0.0, "w1": span, "modified": True, "planes": planes, "front_sloped": front_sloped}
+            log("Created drafted box: {} deg, neutral={}".format(draft_angle, draft_neutral))
+            return shape, dims, meta
+
+        if taper_axis == "z":
+            full = (0.0, length, 0.0, width)
+            cx, cy = length / 2.0, width / 2.0
+            scaled = (cx - cx * taper_scale, cx + cx * taper_scale, cy - cy * taper_scale, cy + cy * taper_scale)
+            span, front_sloped = height, (abs(taper_scale - 1.0) > TOL)
+        elif taper_axis == "y":
+            full = (0.0, length, 0.0, height)
+            cx, cz = length / 2.0, height / 2.0
+            scaled = (cx - cx * taper_scale, cx + cx * taper_scale, cz - cz * taper_scale, cz + cz * taper_scale)
+            span, front_sloped = width, False
+        else:
+            full = (0.0, width, 0.0, height)
+            cy, cz = width / 2.0, height / 2.0
+            scaled = (cy - cy * taper_scale, cy + cy * taper_scale, cz - cz * taper_scale, cz + cz * taper_scale)
+            span, front_sloped = length, (abs(taper_scale - 1.0) > TOL)
+        shape, planes = make_box_prism(full, scaled, taper_axis, 0.0, span)
+        meta = {"axis": taper_axis, "end0": full, "end1": scaled, "w0": 0.0, "w1": span, "modified": True, "planes": planes, "front_sloped": front_sloped}
+        log("Created tapered box: scale={}, axis={}".format(taper_scale, taper_axis))
+        return shape, dims, meta
+
+    elif shape_type == "cylinder":
+        radius = get_num(dimensions, "radius")
+        height = get_num(dimensions, "height")
+        if radius <= 0 or height <= 0:
+            raise ValueError("Cylinder radius and height must be positive.")
+        dims = {"radius": radius, "height": height}
+        r0, r1, modified = radius, radius, False
+        if draft_on:
+            offset = height * math.tan(math.radians(draft_angle))
+            if offset >= radius - 0.5:
+                raise ValueError("Draft angle ({} deg) is too steep for cylinder radius.".format(draft_angle))
+            r0, r1 = (radius, radius - offset) if draft_neutral == "bottom" else (radius - offset, radius)
+            modified = True
+            log("Created drafted cylinder: r0={:.2f}, r1={:.2f}, H={}".format(r0, r1, height))
+        elif taper_on:
+            r0, r1 = radius, radius * taper_scale
+            if r1 < 0.2:
+                raise ValueError("Tapered cylinder top radius is too small.")
+            modified = True
+            log("Created tapered cylinder: r0={:.2f}, r1={:.2f}, H={}".format(r0, r1, height))
+        else:
+            log("Created cylinder: R={} mm, H={} mm".format(radius, height))
+        shape = Part.makeCylinder(r0, height) if abs(r0 - r1) <= TOL else Part.makeCone(r0, r1, height)
+        return shape, dims, {"r0": r0, "r1": r1, "height": height, "modified": modified}
+
+    raise ValueError("Unsupported shape '{}'. Use box or cylinder.".format(shape_type))
+
+
+def inset_rect_for_slope(r0, r1, span, wall):
+    def sf(a0, a1):
+        return math.sqrt(1.0 + ((a1 - a0) / span) ** 2)
+    fu0, fu1 = wall * sf(r0[0], r1[0]), wall * sf(r0[1], r1[1])
+    fv0, fv1 = wall * sf(r0[2], r1[2]), wall * sf(r0[3], r1[3])
+    return (r0[0] + fu0, r0[1] - fu1, r0[2] + fv0, r0[3] - fv1), (r1[0] + fu0, r1[1] - fu1, r1[2] + fv0, r1[3] - fv1)
+
+
+def apply_shell(base_shape, shape_type, dims, meta, shell_cfg, fillet_cfg):
+    shell_on, wall, open_face = shell_cfg
+    if not shell_on:
+        return base_shape
+    fillet_on, fillet_radius, fillet_target = fillet_cfg
+    ext = 1.0
+
+    if shape_type == "box":
+        if open_face not in {"back", "front", "top", "bottom", "left", "right", "none"}:
+            raise ValueError("Unsupported box shell open_face '{}'.".format(open_face))
+        axis = meta["axis"]
+        span = meta["w1"] - meta["w0"]
+        r0, r1 = meta["end0"], meta["end1"]
+        base_i0, base_i1 = inset_rect_for_slope(r0, r1, span, wall)
+
+        if axis == "z":
+            face_role = {"bottom": "w0", "top": "w1", "left": "u0", "right": "u1", "front": "v0", "back": "v1"}
+        elif axis == "y":
+            face_role = {"front": "w0", "back": "w1", "left": "u0", "right": "u1", "bottom": "v0", "top": "v1"}
+        else:
+            face_role = {"left": "w0", "right": "w1", "front": "u0", "back": "u1", "bottom": "v0", "top": "v1"}
+
+        role = face_role.get(open_face)
+        w0 = meta["w0"] - ext if role == "w0" else meta["w0"] + wall
+        w1 = meta["w1"] + ext if role == "w1" else meta["w1"] - wall
+        i0 = lerp_rect(base_i0, base_i1, (w0 - meta["w0"]) / span)
+        i1 = lerp_rect(base_i0, base_i1, (w1 - meta["w0"]) / span)
+
+        if role == "u0":
+            lo = min(r0[0], r1[0]) - ext
+            i0, i1 = (lo, i0[1], i0[2], i0[3]), (lo, i1[1], i1[2], i1[3])
+        elif role == "u1":
+            hi = max(r0[1], r1[1]) + ext
+            i0, i1 = (i0[0], hi, i0[2], i0[3]), (i1[0], hi, i1[2], i1[3])
+        elif role == "v0":
+            lo = min(r0[2], r1[2]) - ext
+            i0, i1 = (i0[0], i0[1], lo, i0[3]), (i1[0], i1[1], lo, i1[3])
+        elif role == "v1":
+            hi = max(r0[3], r1[3]) + ext
+            i0, i1 = (i0[0], i0[1], i0[2], hi), (i1[0], i1[1], i1[2], hi)
+
+        if w1 - w0 <= 0.2 or any(rect[1] - rect[0] <= 0.2 or rect[3] - rect[2] <= 0.2 for rect in (i0, i1)):
+            raise ValueError("Shell wall_thickness ({} mm) is too large for this box.".format(wall))
+
+        cavity, cavity_planes = make_box_prism(i0, i1, axis, w0, w1)
+        if (not meta["modified"]) and fillet_on and fillet_radius > wall and fillet_target in ("outer", "vertical", "top", "bottom"):
+            inner_f = fillet_radius - wall
+            if 2.0 * inner_f >= min(i0[1] - i0[0], i0[3] - i0[2], w1 - w0) - 0.1:
+                raise ValueError("Fillet radius ({} mm) is too large for hollow box.".format(fillet_radius))
+            inner_edges = get_box_outer_edges(cavity, cavity_planes, fillet_target, True, open_face)
+            if inner_edges:
+                cavity = cavity.makeFillet(inner_f, inner_edges)
+                log("Shell inner corner fillet applied: {} mm".format(round(inner_f, 3)))
+
+        result = base_shape.cut(cavity)
+        if result.isNull():
+            raise ValueError("Box shell returned an empty shape.")
+        log("Box shell applied: wall={} mm, open_face={}".format(wall, open_face))
+        return result
+
+    if open_face not in {"top", "bottom", "both", "none"}:
+        raise ValueError("Unsupported cylinder shell open_face '{}'.".format(open_face))
+    r0, r1, height = meta["r0"], meta["r1"], meta["height"]
+    slope = (r1 - r0) / height
+    wall_r = wall * math.sqrt(1.0 + slope * slope)
+    ir0 = r0 - wall_r
+
+    z0 = -ext if open_face in ("bottom", "both") else wall
+    z1 = height + ext if open_face in ("top", "both") else height - wall
+    cr0 = ir0 + slope * z0
+    cr1 = ir0 + slope * z1
+
+    if z1 - z0 <= 0.2 or cr0 <= 0.2 or cr1 <= 0.2:
+        raise ValueError("Cylinder shell wall_thickness ({} mm) is too large.".format(wall))
+    inner_h = z1 - z0
+    cavity = (
+        Part.makeCylinder(cr0, inner_h, App.Vector(0, 0, z0), App.Vector(0, 0, 1))
+        if abs(cr0 - cr1) <= TOL
+        else Part.makeCone(cr0, cr1, inner_h, App.Vector(0, 0, z0), App.Vector(0, 0, 1))
+    )
+
+    if (not meta["modified"]) and fillet_on and fillet_radius > wall and open_face != "both":
+        inner_f = fillet_radius - wall
+        if inner_f >= min(cr0, cr1) or (open_face == "none" and 2.0 * inner_f >= inner_h) or (open_face in ("top", "bottom") and inner_f >= inner_h):
+            raise ValueError("Fillet radius ({} mm) is too large for hollow cylinder.".format(fillet_radius))
+        inner_edges = []
+        for e in cavity.Edges:
+            c = e.Curve
+            if not hasattr(c, "Radius") or abs(c.Radius - cr0) > 1e-4:
+                continue
+            cz = c.Location.z
+            if open_face == "top" and fillet_target in ("outer", "bottom") and abs(cz - z0) <= 1e-4:
+                inner_edges.append(e)
+            elif open_face == "bottom" and fillet_target in ("outer", "top") and abs(cz - z1) <= 1e-4:
+                inner_edges.append(e)
+            elif open_face == "none" and (
+                (fillet_target in ("outer", "bottom") and abs(cz - z0) <= 1e-4)
+                or (fillet_target in ("outer", "top") and abs(cz - z1) <= 1e-4)
+            ):
+                inner_edges.append(e)
+        if inner_edges:
+            cavity = cavity.makeFillet(inner_f, inner_edges)
+            log("Cylinder shell inner fillet applied: {} mm".format(round(inner_f, 3)))
+
+    result = base_shape.cut(cavity)
+    if result.isNull():
+        raise ValueError("Cylinder shell returned an empty shape.")
+    log("Cylinder shell applied: wall={} mm, open_face={}".format(wall, open_face))
+    return result
+
+
+def expand_patterns(patterns, shape_type):
+    extra_holes, extra_slots, extra_cutouts = [], [], []
+    for idx, pat in enumerate(patterns or [], start=1):
+        p_type = str(pat.get("type", "linear")).strip().lower()
+        feat = str(pat.get("feature", "hole")).strip().lower()
+        plane = str(pat.get("plane", "xz" if feat == "front_cutout" else "xy")).strip().lower()
+        if shape_type == "cylinder" and (feat != "hole" or plane != "xy"):
+            raise ValueError("Pattern {} on cylinder supports only 'hole' on 'xy' plane.".format(idx))
+
+        offsets = []
+        if p_type == "linear":
+            c1, s1 = max(1, int(pat.get("count_1", 1))), float(pat.get("spacing_1", 0.0))
+            c2, s2 = max(1, int(pat.get("count_2", 1))), float(pat.get("spacing_2", 0.0))
+            if c1 * c2 > MAX_PATTERN_INSTANCES:
+                raise ValueError("Pattern {} exceeds {} instances.".format(idx, MAX_PATTERN_INSTANCES))
+            bx = get_opt_num(pat, "x", 0.0)
+            b2 = get_opt_num(pat, "z", 0.0) if plane == "xz" else get_opt_num(pat, "y", 0.0)
+            for i in range(c1):
+                for j in range(c2):
+                    offsets.append((bx + i * s1, b2 + j * s2))
+        elif p_type == "circular":
+            count = int(pat.get("count", 4))
+            if count < 2 or count > MAX_PATTERN_INSTANCES:
+                raise ValueError("Circular pattern {} invalid count.".format(idx))
+            cx, c2 = get_num(pat, "center_x", 0.0), get_num(pat, "center_2", 0.0)
+            pr = get_num(pat, "pattern_radius")
+            if pr <= 0:
+                raise ValueError("Circular pattern {} radius must be positive.".format(idx))
+            start_deg, total_deg = float(pat.get("start_angle", 0.0)), float(pat.get("total_angle", 360.0))
+            if total_deg <= 0 or total_deg > 360.0:
+                raise ValueError("Circular pattern {} total_angle must be in (0, 360].".format(idx))
+            step = (total_deg / count) if abs(total_deg - 360.0) <= 1e-6 else (total_deg / (count - 1))
+            for i in range(count):
+                ang = math.radians(start_deg + i * step)
+                offsets.append((cx + pr * math.cos(ang), c2 + pr * math.sin(ang)))
+        else:
+            raise ValueError("Unsupported pattern type '{}'.".format(p_type))
+
+        for u, v in offsets:
+            if feat == "hole":
+                r = get_num(pat, "radius")
+                extra_holes.append({"radius": r, "x": u, "z": v} if plane == "xz" else {"radius": r, "x": u, "y": v})
+            elif feat == "front_cutout":
+                extra_cutouts.append({"x": u, "z": v, "width": get_num(pat, "width"), "height": get_num(pat, "height"), "depth": get_num(pat, "depth", 5.0), "face": "front"})
+            elif feat == "slot":
+                s_item = {"x": u, "y": v, "length": get_num(pat, "length"), "width": get_num(pat, "width")}
+                sr = get_opt_num(pat, "slot_radius")
+                if sr is not None:
+                    s_item["radius"] = sr
+                extra_slots.append(s_item)
+            else:
+                raise ValueError("Unsupported pattern feature '{}'.".format(feat))
+        log("Expanded {} {} pattern {}: {} instances".format(p_type, feat, idx, len(offsets)))
+    return extra_holes, extra_slots, extra_cutouts
+
+
+def parse_mirror(features):
+    raw = features.get("mirror")
+    if not raw or not isinstance(raw, dict) or not raw.get("enabled", False):
+        return None
+    valid_planes = []
+    for p in [str(x).strip().lower() for x in raw.get("planes", ["x"])]:
+        if p not in ("x", "y", "z"):
+            raise ValueError("Unsupported mirror plane '{}'.".format(p))
+        if p not in valid_planes:
+            valid_planes.append(p)
+    if not valid_planes:
+        return None
+    return {
+        "planes": valid_planes,
+        "include_holes": bool(raw.get("include_holes", True)),
+        "include_slots": bool(raw.get("include_slots", True)),
+        "include_cutouts": bool(raw.get("include_cutouts", True)),
+        "include_advanced_holes": bool(raw.get("include_advanced_holes", True)),
+        "include_additives": bool(raw.get("include_additives", True)),
+        "include_extrude": bool(raw.get("include_extrude", True)),
+        "include_cut": bool(raw.get("include_cut", True)),
+        "include_revolve": bool(raw.get("include_revolve", True)),
+        "include_bosses": bool(raw.get("include_bosses", True)),
+        "include_ribs": bool(raw.get("include_ribs", True)),
+    }
+
+
+def mirror_plane_def(plane, shape_type, dims):
+    mx = dims["length"] / 2.0 if shape_type == "box" else 0.0
+    my = dims["width"] / 2.0 if shape_type == "box" else 0.0
+    mz = dims["height"] / 2.0
+    if plane == "x":
+        return App.Vector(mx, 0, 0), App.Vector(1, 0, 0), mx
+    if plane == "y":
+        return App.Vector(0, my, 0), App.Vector(0, 1, 0), my
+    return App.Vector(0, 0, mz), App.Vector(0, 0, 1), mz
+
+
+def mirror_shape_across_planes(tool_shape, mirror_cfg, shape_type, dims, flag_key):
+    shapes = [ensure_positive_volume(tool_shape)]
+    if not mirror_cfg or not mirror_cfg.get(flag_key, False):
+        return shapes
+    for plane in mirror_cfg["planes"]:
+        pt, normal, coord = mirror_plane_def(plane, shape_type, dims)
+        new_shapes = []
+        for s in shapes:
+            c = s.BoundBox.Center
+            c_val = c.x if plane == "x" else (c.y if plane == "y" else c.z)
+            if abs(c_val - coord) <= 1e-4:
+                continue
+            mirrored = ensure_positive_volume(s.mirror(pt, normal))
+            if not mirrored.isNull():
+                new_shapes.append(mirrored)
+        shapes.extend(new_shapes)
+    return shapes
+
+
+def mirror_holes_list(holes, mirror_cfg, shape_type, dims):
+    items = [dict(h) for h in holes]
+    if not mirror_cfg or not mirror_cfg["include_holes"]:
+        return items
+    for plane in mirror_cfg["planes"]:
+        _, _, m = mirror_plane_def(plane, shape_type, dims)
+        additions = []
+        for h in items:
+            nh = dict(h)
+            if plane == "x":
+                nx = 2.0 * m - float(h["x"])
+                if abs(nx - float(h["x"])) <= 1e-4:
+                    continue
+                nh["x"] = nx
+            elif plane == "y" and h.get("y") is not None:
+                ny = 2.0 * m - float(h["y"])
+                if abs(ny - float(h["y"])) <= 1e-4:
+                    continue
+                nh["y"] = ny
+            elif plane == "z" and h.get("z") is not None:
+                nz = 2.0 * m - float(h["z"])
+                if abs(nz - float(h["z"])) <= 1e-4:
+                    continue
+                nh["z"] = nz
+            else:
+                continue
+            additions.append(nh)
+        items.extend(additions)
+    return items
+
+
+def mirror_slots_list(slots, mirror_cfg, shape_type, dims):
+    items = [dict(s) for s in slots]
+    if not mirror_cfg or not mirror_cfg["include_slots"]:
+        return items
+    for plane in mirror_cfg["planes"]:
+        if plane == "z":
+            continue
+        _, _, m = mirror_plane_def(plane, shape_type, dims)
+        additions = []
+        for s in items:
+            ns = dict(s)
+            sx = float(s["width"]) if s.get("height") is not None else float(s["length"])
+            sy = float(s["height"]) if s.get("height") is not None else float(s["width"])
+            if plane == "x":
+                nx = 2.0 * m - (float(s["x"]) + sx)
+                if abs(nx - float(s["x"])) <= 1e-4:
+                    continue
+                ns["x"] = nx
+            elif plane == "y":
+                ny = 2.0 * m - (float(s["y"]) + sy)
+                if abs(ny - float(s["y"])) <= 1e-4:
+                    continue
+                ns["y"] = ny
+            additions.append(ns)
+        items.extend(additions)
+    return items
+
+
+def mirror_cutouts_list(cutouts, mirror_cfg, dims):
+    items = [dict(c) for c in cutouts]
+    if not mirror_cfg or not mirror_cfg["include_cutouts"]:
+        return items
+    for plane in mirror_cfg["planes"]:
+        _, _, m = mirror_plane_def(plane, "box", dims)
+        additions = []
+        for c in items:
+            nc = dict(c)
+            if plane == "x":
+                nx = 2.0 * m - (float(c["x"]) + float(c["width"]))
+                if abs(nx - float(c["x"])) <= 1e-4:
+                    continue
+                nc["x"] = nx
+            elif plane == "z":
+                nz = 2.0 * m - (float(c["z"]) + float(c["height"]))
+                if abs(nz - float(c["z"])) <= 1e-4:
+                    continue
+                nc["z"] = nz
+            elif plane == "y":
+                cur_face = str(c.get("face", "front")).lower()
+                nc["face"] = "back" if cur_face == "front" else "front"
+            additions.append(nc)
+        items.extend(additions)
+    return items
+
+
+def apply_holes(base_shape, holes, shape_type, dims):
+    for index, hole in enumerate(holes or [], start=1):
+        r, x = get_num(hole, "radius"), get_num(hole, "x")
+        if r <= 0:
+            raise ValueError("Hole {} radius must be positive.".format(index))
+        if shape_type == "cylinder":
+            y = get_num(hole, "y")
+            if math.hypot(x, y) + r > dims["radius"] + TOL:
+                raise ValueError("Cylinder hole {} extends outside radius.".format(index))
+            tool = Part.makeCylinder(r, dims["height"] + 2.0, App.Vector(x, y, -1.0), App.Vector(0, 0, 1))
+        else:
+            length, width, height = dims["length"], dims["width"], dims["height"]
+            if hole.get("z") is not None:
+                z = get_num(hole, "z")
+                if x - r < -TOL or x + r > length + TOL or z - r < -TOL or z + r > height + TOL:
+                    raise ValueError("Front hole {} outside bounds.".format(index))
+                tool = Part.makeCylinder(r, width + 2.0, App.Vector(x, -1.0, z), App.Vector(0, 1, 0))
+            elif hole.get("y") is not None:
+                y = get_num(hole, "y")
+                if x - r < -TOL or x + r > length + TOL or y - r < -TOL or y + r > width + TOL:
+                    raise ValueError("Top hole {} outside bounds.".format(index))
+                tool = Part.makeCylinder(r, height + 2.0, App.Vector(x, y, -1.0), App.Vector(0, 0, 1))
+            else:
+                raise ValueError("Hole {} must specify 'y' or 'z'.".format(index))
+        base_shape = base_shape.cut(tool)
+    return base_shape
+
+
+def apply_slots(base_shape, slots, dims):
+    if not slots:
+        return base_shape
+    length_total, width_total, height_total = dims["length"], dims["width"], dims["height"]
+    z_start, cut_h = -1.0, height_total + 2.0
+    for index, slot in enumerate(slots, start=1):
+        x, y = get_num(slot, "x"), get_num(slot, "y")
+        if slot.get("height") is not None:
+            slot_x, slot_y = get_num(slot, "width"), get_num(slot, "height")
+        else:
+            slot_x, slot_y = get_num(slot, "length"), get_num(slot, "width")
+        if slot_x <= 0 or slot_y <= 0:
+            raise ValueError("Slot {} dimensions must be positive.".format(index))
+        max_r = min(slot_x, slot_y) / 2.0
+        r = min(get_opt_num(slot, "radius", max_r), max_r)
+        if r <= 0:
+            raise ValueError("Slot {} invalid radius.".format(index))
+        if x < -TOL or x + slot_x > length_total + TOL or y < -TOL or y + slot_y > width_total + TOL:
+            raise ValueError("Slot {} outside bounds.".format(index))
+        dx, dy = slot_x - 2.0 * r, slot_y - 2.0 * r
+        parts = []
+        if dx > TOL:
+            parts.append(Part.makeBox(dx, slot_y, cut_h, App.Vector(x + r, y, z_start)))
+        if dy > TOL:
+            parts.append(Part.makeBox(slot_x, dy, cut_h, App.Vector(x, y + r, z_start)))
+        centers = []
+        for cx in (x + r, x + slot_x - r):
+            for cy in (y + r, y + slot_y - r):
+                if not any(abs(cx - ex) <= TOL and abs(cy - ey) <= TOL for ex, ey in centers):
+                    centers.append((cx, cy))
+                    parts.append(Part.makeCylinder(r, cut_h, App.Vector(cx, cy, z_start)))
+        tool = parts[0]
+        for p in parts[1:]:
+            tool = tool.fuse(p)
+        base_shape = base_shape.cut(tool.removeSplitter())
+    return base_shape
+
+
+def apply_cutouts(base_shape, cutouts, dims, shell_cfg, meta):
+    if not cutouts:
+        return base_shape
+    length_total, width_total, height_total = dims["length"], dims["width"], dims["height"]
+    for index, cutout in enumerate(cutouts, start=1):
+        x, z = get_num(cutout, "x"), get_num(cutout, "z")
+        cw, ch = get_num(cutout, "width"), get_num(cutout, "height")
+        depth = get_num(cutout, "depth", width_total)
+        face = str(cutout.get("face", "front")).strip().lower()
+        if cw <= 0 or ch <= 0 or depth <= 0:
+            raise ValueError("Cutout {} dimensions must be positive.".format(index))
+        if x < -TOL or x + cw > length_total + TOL or z < -TOL or z + ch > height_total + TOL:
+            raise ValueError("Cutout {} outside bounds.".format(index))
+        if depth > width_total + TOL:
+            raise ValueError("Cutout {} depth exceeds box width.".format(index))
+        if face == "back":
+            y0 = -1.0 if depth >= width_total - TOL else (width_total - depth)
+            td = width_total + 2.0 if depth >= width_total - TOL else (depth + 1.0)
+        else:
+            y0 = -1.0
+            td = width_total + 2.0 if depth >= width_total - TOL else (depth + 1.0)
+        base_shape = base_shape.cut(Part.makeBox(cw, td, ch, App.Vector(x, y0, z)))
+    return base_shape
+
+
+def apply_finger_cavity(base_shape, cavity, dims):
+    if not cavity or not isinstance(cavity, dict) or ("enabled" in cavity and not cavity["enabled"]):
+        return base_shape
+    length, width, height = dims["length"], dims["width"], dims["height"]
+    cw, ch = get_num(cavity, "width"), get_num(cavity, "height")
+    if cw <= 0 or ch <= 0 or cw >= width or ch >= height:
+        raise ValueError("Finger cavity must be positive and smaller than box Y x Z.")
+    return base_shape.cut(Part.makeBox(length + 2.0, cw, ch, App.Vector(-1.0, (width - cw) / 2.0, (height - ch) / 2.0)))
+
+
+def make_advanced_hole_tool(item, index):
+    htype = str(item.get("hole_type", "counterbore")).strip().lower()
+    axis = str(item.get("axis", "z")).strip().lower()
+    direction = str(item.get("direction", "+")).strip()
+    origin = App.Vector(get_num(item, "x", 0.0), get_num(item, "y", 0.0), get_num(item, "z", 0.0))
+    axis_vec, rad_vec = axis_frame(axis, direction)
+    radius, depth = get_num(item, "radius"), get_num(item, "depth")
+    if radius <= 0 or depth <= 0:
+        raise ValueError("Advanced hole {} radius and depth must be positive.".format(index))
+    entry_ext = 0.5
+
+    if htype == "counterbore":
+        cb_r, cb_d = get_num(item, "cb_radius"), get_num(item, "cb_depth")
+        if cb_r <= radius or cb_d <= 0 or cb_d >= depth:
+            raise ValueError("Advanced hole {} invalid counterbore dimensions.".format(index))
+        shank = Part.makeCylinder(radius, depth + entry_ext, origin - axis_vec * entry_ext, axis_vec)
+        cb = Part.makeCylinder(cb_r, cb_d + entry_ext, origin - axis_vec * entry_ext, axis_vec)
+        return ensure_positive_volume(shank.fuse(cb).removeSplitter())
+
+    if htype == "countersink":
+        cs_r, cs_ang = get_num(item, "cs_radius"), get_opt_num(item, "cs_angle", 90.0)
+        if cs_r <= radius or cs_ang < 30.0 or cs_ang > 150.0:
+            raise ValueError("Advanced hole {} invalid countersink dimensions.".format(index))
+        cs_depth = (cs_r - radius) / math.tan(math.radians(cs_ang / 2.0))
+        if cs_depth >= depth:
+            raise ValueError("Advanced hole {} countersink depth >= total depth.".format(index))
+        shank = Part.makeCylinder(radius, depth + entry_ext, origin - axis_vec * entry_ext, axis_vec)
+        cone = Part.makeCone(cs_r, radius, cs_depth, origin, axis_vec)
+        cap = Part.makeCylinder(cs_r, entry_ext, origin - axis_vec * entry_ext, axis_vec)
+        return ensure_positive_volume(shank.fuse(cone).fuse(cap).removeSplitter())
+
+    if htype == "threaded":
+        pitch = get_num(item, "pitch", 0.7)
+        if pitch <= 0:
+            raise ValueError("Advanced hole {} pitch must be positive.".format(index))
+        nominal_r = get_opt_num(item, "nominal_radius")
+        if nominal_r is None:
+            nominal_r = radius + 0.54127 * pitch
+        if nominal_r <= radius:
+            raise ValueError("Advanced hole {} nominal_radius must exceed minor radius.".format(index))
+        eff_pitch = max(pitch, depth / MAX_THREAD_GROOVES)
+        profile_ra = [(0.0, -entry_ext), (radius, -entry_ext), (radius, 0.0)]
+        a0 = 0.0
+        while a0 + eff_pitch <= depth + 1e-6:
+            profile_ra.extend([
+                (radius, a0 + 0.10 * eff_pitch),
+                (nominal_r, a0 + 0.45 * eff_pitch),
+                (nominal_r, a0 + 0.55 * eff_pitch),
+                (radius, a0 + 0.90 * eff_pitch),
+            ])
+            a0 += eff_pitch
+        profile_ra.extend([(radius, depth), (0.0, depth)])
+        pts_3d = dedupe_vectors([origin + rad_vec * r + axis_vec * a for r, a in profile_ra])
+        face = Part.Face(Part.makePolygon(pts_3d + [pts_3d[0]]))
+        return ensure_positive_volume(face.revolve(origin, axis_vec, 360.0))
+
+    raise ValueError("Unsupported advanced hole_type '{}'.".format(htype))
+
+
+def apply_advanced_holes(base_shape, items, mirror_cfg, shape_type, dims):
+    for index, item in enumerate(items or [], start=1):
+        tool = make_advanced_hole_tool(item, index)
+        for s in mirror_shape_across_planes(tool, mirror_cfg, shape_type, dims, "include_advanced_holes"):
+            base_shape = base_shape.cut(s)
+    return base_shape
+
+
+def make_extrude_tool(item, index, forced_op=None):
+    profile = str(item.get("profile", "rectangle")).strip().lower()
+    op = forced_op or str(item.get("operation", "add")).strip().lower()
+    axis = str(item.get("axis", "z")).strip().lower()
+    x, y, z = get_num(item, "x", 0.0), get_num(item, "y", 0.0), get_num(item, "z", 0.0)
+    depth = get_opt_num(item, "depth")
+    if depth is None:
+        depth = get_num(item, "height")
+    if depth <= 0 or axis not in ("x", "y", "z"):
+        raise ValueError("Extrude/cut {} invalid depth or axis.".format(index))
+    axis_vec, _ = axis_frame(axis, "+")
+
+    if profile == "circle":
+        radius = get_num(item, "radius")
+        if radius <= 0:
+            raise ValueError("Extrude/cut {} circle radius must be positive.".format(index))
+        return op, Part.makeCylinder(radius, depth, App.Vector(x, y, z), axis_vec)
+    if profile == "rectangle":
+        rw, rh = get_num(item, "width"), get_num(item, "height")
+        if rw <= 0 or rh <= 0:
+            raise ValueError("Extrude/cut {} rectangle width/height must be positive.".format(index))
+        if axis == "z":
+            return op, Part.makeBox(rw, rh, depth, App.Vector(x, y, z))
+        if axis == "y":
+            return op, Part.makeBox(rw, depth, rh, App.Vector(x, y, z))
+        return op, Part.makeBox(depth, rw, rh, App.Vector(x, y, z))
+    if profile == "polygon":
+        raw_pts = item.get("points") or []
+        if len(raw_pts) < 3:
+            raise ValueError("Extrude/cut {} polygon needs >= 3 points.".format(index))
+        pts_2d = [(float(p[0]), float(p[1])) for p in raw_pts]
+        if abs(signed_area_2d(pts_2d)) <= TOL:
+            raise ValueError("Extrude/cut {} polygon has zero area.".format(index))
+        pts_3d = []
+        for u, v in pts_2d:
+            if axis == "z":
+                pts_3d.append(App.Vector(x + u, y + v, z))
+            elif axis == "y":
+                pts_3d.append(App.Vector(x + u, y, z + v))
+            else:
+                pts_3d.append(App.Vector(x, y + u, z + v))
+        pts_3d = dedupe_vectors(pts_3d)
+        face = Part.Face(Part.makePolygon(pts_3d + [pts_3d[0]]))
+        return op, ensure_positive_volume(face.extrude(axis_vec * depth))
+    raise ValueError("Unsupported extrude/cut profile '{}'.".format(profile))
+
+
+def make_revolve_tool(item, index):
+    op = str(item.get("operation", "add")).strip().lower()
+    axis = str(item.get("axis", "z")).strip().lower()
+    origin = App.Vector(get_num(item, "x", 0.0), get_num(item, "y", 0.0), get_num(item, "z", 0.0))
+    angle = get_num(item, "angle", 360.0)
+    raw_pts = item.get("profile") or []
+    if angle <= 0 or angle > 360.0 or len(raw_pts) < 3:
+        raise ValueError("Revolve {} invalid angle or profile.".format(index))
+    pts_ra = []
+    for p in raw_pts:
+        r, a = float(p[0]), float(p[1])
+        if r < -TOL:
+            raise ValueError("Revolve {} radial coordinate must be >= 0.".format(index))
+        pts_ra.append((0.0 if abs(r) <= TOL else r, a))
+    if abs(signed_area_2d(pts_ra)) <= TOL:
+        raise ValueError("Revolve {} profile has zero area.".format(index))
+    axis_vec, rad_vec = axis_frame(axis, "+")
+    pts_3d = dedupe_vectors([origin + rad_vec * r + axis_vec * a for r, a in pts_ra])
+    face = Part.Face(Part.makePolygon(pts_3d + [pts_3d[0]]))
+    rev = ensure_positive_volume(face.revolve(origin, axis_vec, angle))
+    if rev.isNull():
+        raise ValueError("Revolve {} returned an empty shape.".format(index))
+    return op, rev
+
+
+def make_boss_tool(item, index):
+    axis = str(item.get("axis", "z")).strip().lower()
+    direction = str(item.get("direction", "+")).strip()
+    origin = App.Vector(get_num(item, "x", 0.0), get_num(item, "y", 0.0), get_num(item, "z", 0.0))
+    outer_r = get_num(item, "outer_radius")
+    height = get_num(item, "height")
+    inner_r = get_opt_num(item, "inner_radius", 0.0) or 0.0
+    hole_depth = get_opt_num(item, "hole_depth")
+    if outer_r <= 0 or height <= 0:
+        raise ValueError("Boss {} outer_radius and height must be positive.".format(index))
+    if inner_r < 0 or inner_r >= outer_r:
+        raise ValueError("Boss {} inner_radius must be >= 0 and < outer_radius.".format(index))
+    axis_vec, _ = axis_frame(axis, direction)
+    add_solid = Part.makeCylinder(outer_r, height, origin, axis_vec)
+    cut_solid = None
+    if inner_r > 0:
+        hd = hole_depth if (hole_depth is not None and hole_depth > 0) else height
+        start_pt = origin + axis_vec * (height - hd)
+        cut_solid = Part.makeCylinder(inner_r, hd + 0.5, start_pt, axis_vec)
+    return add_solid, cut_solid
+
+
+def make_rib_tool(item, index):
+    x = get_num(item, "x", 0.0)
+    y = get_num(item, "y", 0.0)
+    z = get_num(item, "z", 0.0)
+    length = get_num(item, "length")
+    width = get_num(item, "width")
+    height = get_num(item, "height")
+    axis = str(item.get("axis", "x")).strip().lower()
+    tapered = bool(item.get("tapered", True))
+    if min(length, width, height) <= 0:
+        raise ValueError("Rib {} dimensions must be positive.".format(index))
+    if not tapered:
+        if axis == "x":
+            return Part.makeBox(length, width, height, App.Vector(x, y, z))
+        return Part.makeBox(width, length, height, App.Vector(x, y, z))
+    if axis == "x":
+        pts = [App.Vector(x, y, z), App.Vector(x + length, y, z), App.Vector(x, y, z + height)]
+        face = Part.Face(Part.makePolygon(pts + [pts[0]]))
+        return ensure_positive_volume(face.extrude(App.Vector(0, width, 0)))
+    pts = [App.Vector(x, y, z), App.Vector(x, y + length, z), App.Vector(x, y, z + height)]
+    face = Part.Face(Part.makePolygon(pts + [pts[0]]))
+    return ensure_positive_volume(face.extrude(App.Vector(width, 0, 0)))
+
+
+def targets_overlap(ft, ct, shell_on, open_face):
+    if ft == ct or (ft == "outer" and ct in ("vertical", "top", "bottom")) or (ct == "outer" and ft in ("vertical", "top", "bottom")):
+        return True
+    if shell_on and open_face != "none" and ct == "open_rim" and ft == open_face:
+        return True
+    return False
+
+
+def get_cylinder_edges(shape_obj, meta, target, shell_on, open_face):
+    r0, r1, height = meta["r0"], meta["r1"], meta["height"]
+    if target == "vertical":
+        raise ValueError("Cylinder does not have vertical box edges.")
+    if target == "open_rim" and (not shell_on or open_face == "none"):
+        raise ValueError("target='open_rim' requires shell enabled with an open face.")
+    selected = []
+    for e in shape_obj.Edges:
+        c = e.Curve
+        if not hasattr(c, "Radius"):
+            continue
+        cz = c.Location.z
+        is_bottom = abs(cz) <= 1e-3 and abs(c.Radius - r0) <= 1e-2
+        is_top = abs(cz - height) <= 1e-3 and abs(c.Radius - r1) <= 1e-2
+        if not (is_bottom or is_top):
+            continue
+        if target == "open_rim":
+            if (open_face in ("top", "both") and is_top) or (open_face in ("bottom", "both") and is_bottom):
+                selected.append(e)
+        elif target == "top":
+            if is_top and not (shell_on and open_face in ("top", "both")):
+                selected.append(e)
+        elif target == "bottom":
+            if is_bottom and not (shell_on and open_face in ("bottom", "both")):
+                selected.append(e)
+        elif target == "outer":
+            if shell_on and ((open_face == "top" and is_top) or (open_face == "bottom" and is_bottom) or open_face == "both"):
+                continue
+            selected.append(e)
+    return selected
+
+
+def filter_edges_near_cutouts(edges, dims, cutouts, radius, meta):
+    if not cutouts or meta.get("front_sloped"):
+        return edges
+    length, height = dims["length"], dims["height"]
+    kept = []
+    for e in edges:
+        vs = e.Vertexes
+        if len(vs) != 2:
+            kept.append(e)
+            continue
+        p1, p2 = vs[0].Point, vs[1].Point
+        if abs(p1.y) > 1e-4 or abs(p2.y) > 1e-4:
+            kept.append(e)
+            continue
+        unsafe = False
+        for c in cutouts:
+            if str(c.get("face", "front")).lower() != "front":
+                continue
+            cx, cz, cw, ch = get_num(c, "x"), get_num(c, "z"), get_num(c, "width"), get_num(c, "height")
+            if abs(p1.z - p2.z) <= 1e-4:
+                ex0, ex1 = min(p1.x, p2.x), max(p1.x, p2.x)
+                if cx < ex1 - TOL and cx + cw > ex0 + TOL:
+                    if (abs(p1.z - height) <= 1e-4 and height - (cz + ch) < radius) or (abs(p1.z) <= 1e-4 and cz < radius):
+                        unsafe = True
+            elif abs(p1.x - p2.x) <= 1e-4:
+                ez0, ez1 = min(p1.z, p2.z), max(p1.z, p2.z)
+                if cz < ez1 - TOL and cz + ch > ez0 + TOL:
+                    if (abs(p1.x) <= 1e-4 and cx < radius) or (abs(p1.x - length) <= 1e-4 and length - (cx + cw) < radius):
+                        unsafe = True
+        if not unsafe:
+            kept.append(e)
+    return kept
+
+
+def apply_fillet_and_chamfer(base_shape, shape_type, dims, meta, shell_cfg, fillet_cfg, chamfer_cfg, cutouts):
+    shell_on, wall, open_face = shell_cfg
+    f_on, f_rad, f_target = fillet_cfg
+    c_on, c_dist, c_target = chamfer_cfg
+
+    if f_on and c_on and targets_overlap(f_target, c_target, shell_on, open_face):
+        raise ValueError("Fillet target '{}' and Chamfer target '{}' overlap.".format(f_target, c_target))
+
+    if f_on:
+        edges = (
+            filter_edges_near_cutouts(get_box_outer_edges(base_shape, meta["planes"], f_target, shell_on, open_face), dims, cutouts, f_rad, meta)
+            if shape_type == "box"
+            else get_cylinder_edges(base_shape, meta, f_target, shell_on, open_face)
+        )
+        if not edges:
+            raise ValueError("No suitable outer edges found for Fillet.")
+        try:
+            base_shape = base_shape.makeFillet(f_rad, edges)
+        except Exception as err:
+            raise ValueError("Fillet failed: {}".format(err))
+
+    if c_on:
+        if c_target == "open_rim" and shell_on and c_dist >= wall:
+            raise ValueError("Chamfer distance on 'open_rim' must be less than wall_thickness.")
+        if shape_type == "box":
+            edges = get_box_outer_edges(base_shape, meta["planes"], c_target, shell_on, open_face, fillet_radius=f_rad if f_on else 0.0, include_corner_arcs=f_on)
+            if c_target != "open_rim":
+                edges = filter_edges_near_cutouts(edges, dims, cutouts, c_dist, meta)
+        else:
+            edges = get_cylinder_edges(base_shape, meta, c_target, shell_on, open_face)
+        if not edges:
+            raise ValueError("No suitable outer edges found for Chamfer.")
+        try:
+            base_shape = base_shape.makeChamfer(c_dist, edges)
+        except Exception as err:
+            raise ValueError("Chamfer failed: {}".format(err))
+
+    return base_shape
+
+
+def make_additive_tool(item, index):
+    kind = str(item.get("type", "")).strip().lower()
+    pos = App.Vector(get_num(item, "x", 0.0), get_num(item, "y", 0.0), get_num(item, "z", 0.0))
+    if kind == "cylinder":
+        r, h = get_num(item, "radius"), get_num(item, "height")
+        if r <= 0 or h <= 0:
+            raise ValueError("Additive cylinder {} dimensions must be positive.".format(index))
+        return Part.makeCylinder(r, h, pos)
+    if kind == "cone":
+        r1, r2, h = get_num(item, "radius1"), get_num(item, "radius2"), get_num(item, "height")
+        if r1 < 0 or r2 < 0 or (r1 == 0 and r2 == 0) or h <= 0:
+            raise ValueError("Additive cone {} invalid dimensions.".format(index))
+        return Part.makeCone(r1, r2, h, pos)
+    if kind == "sphere":
+        r = get_num(item, "radius")
+        if r <= 0:
+            raise ValueError("Additive sphere {} radius must be positive.".format(index))
+        return Part.makeSphere(r, pos)
+    raise ValueError("Unsupported additive shape '{}'.".format(kind))
+
+
+def validate_shape(shape, allow_multi_solid=False):
+    if shape is None or not hasattr(shape, "isNull"):
+        raise ValueError("Model generator did not return a valid FreeCAD Part.Shape.")
+    shape = shape.removeSplitter()
+    if shape.isNull() or not shape.isValid():
+        raise ValueError("Final geometry is empty or invalid (check self-intersections, zero thickness, or invalid booleans).")
+    solids = shape.Solids
+    if not solids:
+        raise ValueError("Final geometry produced no solid bodies (make sure faces/shells are turned into solids).")
+    if not allow_multi_solid and len(solids) != 1:
+        # Try fusing overlapping solids cleanly if compound has overlapping parts
+        try:
+            fused = solids[0]
+            for s in solids[1:]:
+                fused = fused.fuse(s)
+            fused = fused.removeSplitter()
+            if len(fused.Solids) == 1 and fused.isValid():
+                return fused
+        except Exception:
+            pass
+        raise ValueError(
+            "Final geometry has {} separate solids (must be 1 connected solid; ensure all parts overlap or connect).".format(len(solids))
+        )
+    if shape.Volume <= 0:
+        raise ValueError("Final solid has non-positive volume.")
+    return shape
+
+
+def compute_metrics(shape):
+    bb = shape.BoundBox
+    return {
+        "volume_mm3": round(float(shape.Volume), 3),
+        "surface_area_mm2": round(float(shape.Area), 3),
+        "bbox": {
+            "xmin": round(float(bb.XMin), 3),
+            "xmax": round(float(bb.XMax), 3),
+            "x_size": round(float(bb.XLength), 3),
+            "ymin": round(float(bb.YMin), 3),
+            "ymax": round(float(bb.YMax), 3),
+            "y_size": round(float(bb.YLength), 3),
+            "zmin": round(float(bb.ZMin), 3),
+            "zmax": round(float(bb.ZMax), 3),
+            "z_size": round(float(bb.ZLength), 3),
+        },
+        "solids_count": len(shape.Solids),
+        "faces_count": len(shape.Faces),
+        "edges_count": len(shape.Edges),
+    }
+
+
+def save_and_export(shape, design_name):
+    os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+    safe_name = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in design_name) or "Generated_CAD"
+    fcstd_path = os.path.join(OUTPUT_FOLDER, safe_name + ".FCStd")
+    step_path = os.path.join(OUTPUT_FOLDER, safe_name + ".step")
+    stl_path = os.path.join(OUTPUT_FOLDER, safe_name + ".stl")
+
+    doc = App.newDocument("Dynamic_CAD")
+    obj = doc.addObject("Part::Feature", "GeneratedModel")
+    obj.Label = safe_name
+    obj.Shape = shape
+    doc.recompute()
+
+    doc.saveAs(fcstd_path)
+    Part.export([obj], step_path)
+
+    # High-resolution tessellation for STL when MeshPart is available
+    exported_stl = False
+    try:
+        import MeshPart
+        mesh = MeshPart.meshFromShape(Shape=shape, LinearDeflection=0.08, AngularDeflection=0.25, Relative=False)
+        mesh.write(stl_path)
+        exported_stl = os.path.isfile(stl_path) and os.path.getsize(stl_path) > 0
+    except Exception:
+        exported_stl = False
+    if not exported_stl:
+        Mesh.export([obj], stl_path)
+
+    for path in (fcstd_path, step_path, stl_path):
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            raise RuntimeError("Export failed or empty file: " + path)
+
+    if App.GuiUp:
+        import FreeCADGui as Gui
+        gui_doc = Gui.activeDocument()
+        if gui_doc and gui_doc.activeView():
+            gui_doc.activeView().viewAxonometric()
+            gui_doc.activeView().fitAll()
+    return obj
+
+
+def build_parametric_shape(data):
+    if str(data.get("unit", "mm")).strip().lower() != "mm":
+        raise ValueError("Only millimetres (mm) are supported.")
+
+    shape_type = str(data.get("shape", "box")).strip().lower()
+    features = data.get("features", {})
+    if not isinstance(features, dict):
+        raise ValueError("Features must be a JSON object.")
+
+    if shape_type == "cylinder":
+        for box_only in ("slots", "front_cutouts", "finger_cavity"):
+            if features.get(box_only):
+                raise ValueError("{} is supported only for box designs.".format(box_only))
+
+    draft_cfg = parse_draft(features, shape_type)
+    taper_cfg = parse_taper(features, shape_type)
+    shell_cfg = parse_shell(features, shape_type)
+    fillet_cfg = parse_fillet(features)
+    chamfer_cfg = parse_chamfer(features)
+    mirror_cfg = parse_mirror(features)
+
+    shape, dims, meta = make_base_with_modifier(data, draft_cfg, taper_cfg)
+    shape = apply_shell(shape, shape_type, dims, meta, shell_cfg, fillet_cfg)
+
+    pat_holes, pat_slots, pat_cutouts = expand_patterns(features.get("patterns", []), shape_type)
+    all_holes = mirror_holes_list(list(features.get("holes", [])) + pat_holes, mirror_cfg, shape_type, dims)
+    all_slots = mirror_slots_list(list(features.get("slots", [])) + pat_slots, mirror_cfg, shape_type, dims) if shape_type == "box" else []
+    all_cutouts = mirror_cutouts_list(list(features.get("front_cutouts", [])) + pat_cutouts, mirror_cfg, dims) if shape_type == "box" else []
+
+    shape = apply_holes(shape, all_holes, shape_type, dims)
+    if shape_type == "box":
+        shape = apply_slots(shape, all_slots, dims)
+        shape = apply_cutouts(shape, all_cutouts, dims, shell_cfg, meta)
+        shape = apply_finger_cavity(shape, features.get("finger_cavity"), dims)
+
+    shape = apply_advanced_holes(shape, features.get("advanced_holes", []), mirror_cfg, shape_type, dims)
+
+    sub_tools, add_tools = [], []
+    for i, item in enumerate(features.get("extrude", []), start=1):
+        op, tool = make_extrude_tool(item, i)
+        target_list = sub_tools if op == "subtract" else add_tools
+        for s in mirror_shape_across_planes(tool, mirror_cfg, shape_type, dims, "include_extrude"):
+            target_list.append(s)
+
+    for i, item in enumerate(features.get("cut", []), start=1):
+        _, tool = make_extrude_tool(item, i, forced_op="subtract")
+        for s in mirror_shape_across_planes(tool, mirror_cfg, shape_type, dims, "include_cut"):
+            sub_tools.append(s)
+
+    for i, item in enumerate(features.get("revolve", []), start=1):
+        op, tool = make_revolve_tool(item, i)
+        target_list = sub_tools if op == "subtract" else add_tools
+        for s in mirror_shape_across_planes(tool, mirror_cfg, shape_type, dims, "include_revolve"):
+            target_list.append(s)
+
+    for tool in sub_tools:
+        shape = shape.cut(tool)
+
+    shape = apply_fillet_and_chamfer(shape, shape_type, dims, meta, shell_cfg, fillet_cfg, chamfer_cfg, all_cutouts)
+
+    for i, item in enumerate(features.get("additive_shapes", []), start=1):
+        tool = make_additive_tool(item, i)
+        for s in mirror_shape_across_planes(tool, mirror_cfg, shape_type, dims, "include_additives"):
+            shape = shape.fuse(s)
+
+    for i, item in enumerate(features.get("bosses", []), start=1):
+        add_s, cut_s = make_boss_tool(item, i)
+        for s in mirror_shape_across_planes(add_s, mirror_cfg, shape_type, dims, "include_bosses"):
+            shape = shape.fuse(s)
+        if cut_s is not None:
+            for c in mirror_shape_across_planes(cut_s, mirror_cfg, shape_type, dims, "include_bosses"):
+                shape = shape.cut(c)
+
+    for i, item in enumerate(features.get("ribs", []), start=1):
+        rib_s = make_rib_tool(item, i)
+        for s in mirror_shape_across_planes(rib_s, mirror_cfg, shape_type, dims, "include_ribs"):
+            shape = shape.fuse(s)
+
+    for tool in add_tools:
+        shape = shape.fuse(tool)
+
+    return validate_shape(shape, allow_multi_solid=False)
+
+
+def build_script_shape(data):
+    script = str(data.get("script", "")).strip()
+    if not script:
+        raise ValueError("FreeCAD script mode requires non-empty 'script'.")
+    allow_multi = bool(data.get("allow_multi_solid", False))
+
+    allowed_modules = {"math": math, "Part": Part, "FreeCAD": App}
+
+    def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name in allowed_modules:
+            return allowed_modules[name]
+        raise ImportError("Module '{}' is not allowed in FreeCAD script mode.".format(name))
+
+    safe_builtins = {
+        "__import__": safe_import,
+        "abs": abs, "all": all, "any": any, "bool": bool, "dict": dict,
+        "enumerate": enumerate, "float": float, "int": int, "len": len,
+        "list": list, "max": max, "min": min, "pow": pow, "range": range,
+        "round": round, "set": set, "sorted": sorted, "str": str,
+        "sum": sum, "tuple": tuple, "zip": zip, "print": log,
+        "ValueError": ValueError, "RuntimeError": RuntimeError, "Exception": Exception,
+    }
+    ns = {
+        "__builtins__": safe_builtins,
+        "App": App,
+        "FreeCAD": App,
+        "Part": Part,
+        "Vector": App.Vector,
+        "Matrix": App.Matrix,
+        "Rotation": App.Rotation,
+        "Placement": App.Placement,
+        "math": math,
+    }
+    exec(compile(script, "<ai_cad_script>", "exec"), ns, ns)
+    if "build_model" in ns and callable(ns["build_model"]):
+        shape = ns["build_model"]()
+    elif "shape" in ns:
+        shape = ns["shape"]
+    elif "result" in ns:
+        shape = ns["result"]
+    else:
+        raise ValueError("Script must define build_model() returning a Part.Shape.")
+    return validate_shape(shape, allow_multi_solid=allow_multi)
+
+
+def main():
+    if not os.path.isfile(INPUT_FILE):
+        raise FileNotFoundError("Input JSON not found: " + INPUT_FILE)
+    with open(INPUT_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    design_name = str(data.get("design_name", "")).strip()
+    if not design_name:
+        raise ValueError("Design name cannot be empty.")
+    write_status("running", design_name, "")
+
+    mode = str(data.get("mode", "parametric")).strip().lower()
+    if mode == "freecad_script":
+        log("Running in FreeCAD Script mode for: " + design_name)
+        shape = build_script_shape(data)
+    else:
+        log("Running in Parametric mode for: " + design_name)
+        shape = build_parametric_shape(data)
+
+    metrics = compute_metrics(shape)
+    obj = save_and_export(shape, design_name)
+    write_status("success", design_name, "", metrics=metrics)
+    log("DYNAMIC CAD GENERATION SUCCESSFUL: {} | Volume={} mm3".format(design_name, metrics["volume_mm3"]))
+
+
+try:
+    main()
+except Exception as error:
+    err_text = str(error)
+    log("ERROR: " + err_text)
+    traceback.print_exc()
+    d_name = ""
+    try:
+        with open(INPUT_FILE, "r", encoding="utf-8") as f:
+            d_name = str(json.load(f).get("design_name", ""))
+    except Exception:
+        pass
+    write_status("error", d_name, err_text)
+    raise

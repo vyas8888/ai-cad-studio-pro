@@ -1,0 +1,1497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#2563eb">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>AI CAD Studio Pro — Prompt to 3D (.FCStd / .STEP / .STL)</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+:root {
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-2: #172033;
+  --surface-3: #1e293b;
+  --border: #26334a;
+  --border-hi: #3b82f6;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #3b82f6;
+  --accent-hi: #2563eb;
+  --emerald: #10b981;
+  --amber: #f59e0b;
+  --danger: #ef4444;
+  --purple: #8b5cf6;
+  --radius: 10px;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.45;
+}
+header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 24px;
+  background: #0f172a;
+  border-bottom: 1px solid var(--border);
+}
+.brand h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.02em; display: flex; align-items: center; gap: 8px; }
+.badge-pro { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: linear-gradient(135deg, #3b82f6, #8b5cf6); color: #fff; font-weight: 700; }
+.brand p { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); }
+.header-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.status-pill {
+  font-size: 12px; padding: 6px 12px; border-radius: 999px; font-weight: 600;
+  background: rgba(239, 68, 68, 0.14); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35);
+}
+.status-pill.ok { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.35); }
+.status-pill.warn { background: rgba(245, 158, 11, 0.14); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+select.compact, input.compact {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 7px; padding: 6px 10px; font-size: 12.5px; width: auto;
+}
+#actionBanner {
+  display: none; padding: 10px 24px; font-size: 13.5px; font-weight: 600;
+  border-bottom: 1px solid var(--border); text-align: center;
+}
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(420px, 1.05fr) minmax(420px, 1fr);
+  gap: 18px;
+  max-width: 1620px;
+  margin: 18px auto;
+  padding: 0 18px 28px;
+  align-items: start;
+}
+.card-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  margin-bottom: 16px;
+}
+.sticky-right { position: sticky; top: 16px; }
+h2 { margin: 0 0 12px; font-size: 16px; font-weight: 700; color: #f8fafc; }
+h3 { margin: 0 0 8px; font-size: 14px; color: #f1f5f9; }
+label { display: block; margin: 8px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+input, select, textarea {
+  width: 100%; padding: 8px 10px; border-radius: 7px;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border); font-size: 13px;
+}
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--border-hi); }
+textarea { resize: vertical; font-family: inherit; }
+textarea.code-box { font-family: "Cascadia Code", Consolas, monospace; font-size: 12.5px; line-height: 1.45; min-height: 220px; }
+button {
+  border: none; border-radius: 8px; padding: 9px 14px; font-size: 13px;
+  font-weight: 600; cursor: pointer; color: #fff; background: var(--accent);
+  transition: background 0.15s, transform 0.05s, opacity 0.15s;
+}
+button:hover { background: var(--accent-hi); }
+button:active { transform: translateY(1px); }
+button:disabled { opacity: 0.55; cursor: wait; }
+.btn-primary-xl {
+  width: 100%; padding: 13px 18px; font-size: 15px; font-weight: 700;
+  background: linear-gradient(135deg, #2563eb, #7c3aed);
+  box-shadow: 0 4px 18px rgba(37, 99, 235, 0.32);
+}
+.btn-primary-xl:hover { filter: brightness(1.08); }
+.btn-emerald { background: #059669; }
+.btn-emerald:hover { background: #047857; }
+.btn-secondary { background: var(--surface-3); border: 1px solid var(--border); color: var(--text); }
+.btn-secondary:hover { background: #293548; }
+.btn-danger { background: #dc2626; }
+.btn-danger:hover { background: #b91c1c; }
+.btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 6px; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip {
+  background: var(--surface-2); border: 1px solid var(--border); color: #cbd5e1;
+  padding: 5px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+}
+.chip:hover { border-color: var(--accent); color: #fff; background: var(--surface-3); }
+.dropzone {
+  margin-top: 10px; padding: 10px 14px; border: 1.5px dashed #3b82f680;
+  border-radius: 8px; background: rgba(59, 130, 246, 0.06);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer;
+  font-size: 12.5px; color: #93c5fd;
+}
+.dropzone:hover { background: rgba(59, 130, 246, 0.12); }
+.img-thumb-wrap { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.img-thumb-wrap img { height: 54px; border-radius: 6px; border: 1px solid var(--border-hi); }
+.inline-check { display: inline-flex; align-items: center; gap: 7px; margin: 6px 14px 6px 0; font-size: 12.5px; font-weight: 600; color: var(--text); cursor: pointer; }
+.inline-check input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); transform: scale(1.1); }
+.hidden { display: none !important; }
+.chat-log {
+  margin-top: 12px; max-height: 210px; overflow-y: auto;
+  padding: 10px; background: #090e1a; border: 1px solid var(--border); border-radius: 8px;
+}
+.chat-msg { margin: 6px 0; padding: 8px 11px; border-radius: 8px; font-size: 12.5px; white-space: pre-wrap; }
+.chat-msg.user { background: rgba(59, 130, 246, 0.18); color: #bfdbfe; margin-left: 26px; }
+.chat-msg.system { background: var(--surface-2); color: var(--muted); }
+.chat-msg.success { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; border-left: 3px solid var(--emerald); }
+.chat-msg.error { background: rgba(239, 68, 68, 0.15); color: #fca5a5; border-left: 3px solid var(--danger); }
+
+/* Tabs */
+.tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); margin-bottom: 14px; padding-bottom: 8px; flex-wrap: wrap; }
+.tab-btn { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 12px; font-size: 12.5px; }
+.tab-btn.active { background: var(--surface-3); color: #fff; border-color: var(--border); }
+
+/* Parametric form details */
+details.feat { margin-top: 10px; border: 1px solid var(--border); border-radius: 8px; background: #0e1525; padding: 8px 12px; }
+details.feat summary { font-weight: 600; font-size: 13.5px; cursor: pointer; color: #e2e8f0; }
+details.feat[open] summary { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--border); }
+.sub-card { margin-top: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.sub-card h4 { margin: 0 0 6px; font-size: 13px; color: #93c5fd; }
+.row-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+.row-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.row-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+
+/* 3D Viewer */
+.viewer-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+#viewer {
+  width: 100%; height: 500px; border-radius: 10px; overflow: hidden;
+  border: 1px solid var(--border);
+  background: radial-gradient(circle at 50% 35%, #1b2842 0%, #0b1120 100%);
+  display: flex; align-items: center; justify-content: center; position: relative;
+}
+#viewer canvas { display: block; width: 100%; height: 100%; }
+.telemetry-grid {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 12px;
+}
+.tele-box {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+}
+.tele-box .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.tele-box .v { font-size: 13px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
+
+.output-bar {
+  margin-top: 14px; padding: 12px; border-radius: 9px;
+  background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.3);
+}
+.output-path { font-family: Consolas, monospace; font-size: 11.5px; color: #94a3b8; word-break: break-all; margin-bottom: 8px; }
+.dl-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.dl-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 9px 10px; border-radius: 7px; font-size: 12.5px; font-weight: 700;
+  text-decoration: none; color: #fff; background: var(--surface-3); border: 1px solid var(--border);
+}
+.dl-btn:hover { border-color: var(--emerald); background: #1e3a3a; }
+.dl-btn.zip { background: #059669; border-color: #059669; }
+.dl-btn.zip:hover { background: #047857; }
+
+/* Output browser */
+.output-item {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface-2); margin-bottom: 8px;
+}
+.output-item-title { font-weight: 700; font-size: 13px; color: #f1f5f9; }
+.output-item-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.fmt-badge { display: inline-block; font-size: 10.5px; font-weight: 700; padding: 2px 6px; border-radius: 4px; background: #1e293b; color: #6ee7b7; margin-right: 4px; border: 1px solid #334155; }
+.note { font-size: 12px; color: var(--muted); }
+
+@media (max-width: 1060px) {
+  .workbench { grid-template-columns: 1fr; }
+  .sticky-right { position: static; }
+  .telemetry-grid, .dl-grid { grid-template-columns: repeat(2, 1fr); }
+}
+@media (max-width: 640px) {
+  .row-2, .row-3, .row-4 { grid-template-columns: 1fr; }
+  #viewer { height: 360px; }
+}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>AI CAD Studio <span class="badge-pro">PRO 2.0</span></h1>
+    <p>Prompt &rarr; Hybrid FreeCAD 26.3 Engine &rarr; .FCStd + .STEP + .STL in Output Folder</p>
+  </div>
+  <div class="header-controls">
+    <select id="aiModelSelect" class="compact" title="Gemini Model">
+      <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (Fastest)</option>
+      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Flagship)</option>
+      <option value="gemini-3.6-flash">Gemini 3.6 Flash</option>
+      <option value="gemini-3.5-flash">Gemini 3.5 Flash</option>
+      <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
+    </select>
+    <select id="forceModeSelect" class="compact" title="Generation Mode">
+      <option value="auto">Mode: Auto Hybrid</option>
+      <option value="parametric">Mode: Parametric Enclosure</option>
+      <option value="freecad_script">Mode: FreeCAD Python Script</option>
+    </select>
+    <span id="sysBanner" class="status-pill">Connecting...</span>
+    <button type="button" id="installAppBtn" class="btn-emerald btn-sm hidden" onclick="installPWA()">Install App</button>
+  </div>
+</header>
+
+<div id="actionBanner"></div>
+
+<div class="workbench">
+  <!-- LEFT COLUMN: PROMPT + WORKSPACE TABS -->
+  <div>
+    <div class="card-panel">
+      <h2>1. Prompt to 3D CAD Model</h2>
+      <textarea id="aiPrompt" rows="3" placeholder="Describe any 3D part or enclosure in plain English...&#10;Examples:&#10;• Design a 24-tooth spur gear, module 2, 10mm thick, 8mm center bore with keyway&#10;• Create a Raspberry Pi 4 enclosure with ventilation slots, USB/HDMI cutouts, and M2.5 standoffs&#10;• Make a heavy-duty NEMA 17 stepper motor L-bracket with two gusset ribs"></textarea>
+
+      <div class="dropzone" id="imageDropZone" onclick="document.getElementById('imageInput').click()">
+        <span>📎 Optional: Click or drop a reference image / sketch / engineering drawing (PNG, JPG, WebP)</span>
+        <span class="note" id="imageFileLabel">None</span>
+      </div>
+      <input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp" class="hidden">
+      <div id="imagePreviewWrap" class="img-thumb-wrap hidden">
+        <img id="imagePreviewImg" alt="Reference preview">
+        <div>
+          <div id="imageInfoText" class="note"></div>
+          <button type="button" class="btn-secondary btn-sm" onclick="clearImage()">Remove Image</button>
+        </div>
+      </div>
+
+      <div class="btn-row" style="justify-content: space-between; margin-top: 8px;">
+        <label class="inline-check" style="margin:0;">
+          <input type="checkbox" id="iterativeMode">
+          Modify current loaded design (conversational edit)
+        </label>
+        <button type="button" class="btn-secondary btn-sm" onclick="newBlankDesign()">New Design</button>
+      </div>
+
+      <div class="btn-row">
+        <button type="button" id="promptBuildBtn" class="btn-primary-xl" onclick="promptToCAD(true)">
+          Generate 3D Model &amp; Save All 3 Files
+        </button>
+      </div>
+      <div class="btn-row">
+        <button type="button" id="interpretOnlyBtn" class="btn-secondary btn-sm" onclick="promptToCAD(false)">Preview Code / JSON Only</button>
+        <span class="note" id="aiStatus">Ready.</span>
+      </div>
+
+      <div class="chips">
+        <button type="button" class="chip" onclick="useSamplePrompt('Design a 24-tooth involute-style spur gear, 48mm pitch diameter, 10mm thickness, 8mm center shaft bore, and chamfered rim.')">Spur Gear</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Make a heavy-duty NEMA 17 stepper motor L-bracket, 5mm thick aluminum style, with 22mm pilot hole, four M3 mounting holes on 31mm spacing, base mounting slots, and two triangular gusset ribs.')">NEMA 17 Bracket</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Create an extruded aluminum heatsink 80x60mm base, 4mm base thickness, with 11 vertical cooling fins 22mm tall and 4 corner M3 mounting holes.')">Finned Heatsink</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Design a vented Raspberry Pi 4 enclosure box with 2.5mm walls, open top, 4 internal M2.5 PCB standoffs, side port cutouts, and 2mm rounded outer edges.')">RPi 4 Enclosure</button>
+        <button type="button" class="chip" onclick="loadPreset('monitor')">Preset: Patient Monitor</button>
+        <button type="button" class="chip" onclick="loadPreset('flange')">Preset: Cylinder Flange</button>
+        <button type="button" class="chip" onclick="loadPreset('taper')">Preset: Tapered Sensor</button>
+      </div>
+
+      <div class="chat-log" id="chatLog">
+        <div class="chat-msg system">Studio ready. Enter any prompt to auto-generate .FCStd, .STEP, and .STL files directly into your Output Folder.</div>
+      </div>
+    </div>
+
+    <div class="card-panel">
+      <div class="tabs">
+        <button type="button" class="tab-btn active" data-tab="tabOutputs" onclick="switchTab('tabOutputs', this)">Output Folder (<span id="outputCountBadge">0</span>)</button>
+        <button type="button" class="tab-btn" data-tab="tabCode" onclick="switchTab('tabCode', this)">JSON / Python Script</button>
+        <button type="button" class="tab-btn" data-tab="tabForm" onclick="switchTab('tabForm', this)">Parametric Editor (12 Features)</button>
+      </div>
+
+      <!-- TAB: OUTPUT FOLDER -->
+      <div id="tabOutputs" class="tab-pane">
+        <div class="btn-row" style="margin-top:0; margin-bottom:10px;">
+          <input id="outputSearch" placeholder="Filter models in Output Folder..." oninput="renderOutputsList()" style="flex:1;">
+          <button type="button" class="btn-secondary btn-sm" onclick="refreshOutputs()">Refresh</button>
+        </div>
+        <div class="note" id="outputFolderBanner" style="margin-bottom:8px;">Output Folder: loading...</div>
+        <div id="outputsList"></div>
+      </div>
+
+      <!-- TAB: CODE / JSON -->
+      <div id="tabCode" class="tab-pane hidden">
+        <div class="row-2">
+          <div><label for="codeDesignName">Design Name</label><input id="codeDesignName" value="Custom_CAD_Part"></div>
+          <div><label for="codeModeBadge">Active Mode</label><input id="codeModeBadge" value="parametric" readonly></div>
+        </div>
+        <label for="codeEditor">Editable FreeCAD Python Script (`build_model()`) or Parametric CAD JSON</label>
+        <textarea id="codeEditor" class="code-box" placeholder="Generated Parametric JSON or FreeCAD Python Script will appear here..."></textarea>
+        <div class="btn-row">
+          <button type="button" class="btn-emerald" onclick="buildFromCodeEditor()">Build in FreeCAD &amp; Export 3 Files</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="exportFormToCode()">Load Parametric Form JSON</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="loadCodeJsonToForm()">Apply JSON to Form</button>
+        </div>
+        <div id="codeStatus" class="note" style="margin-top:6px;"></div>
+      </div>
+
+      <!-- TAB: PARAMETRIC FORM -->
+      <div id="tabForm" class="tab-pane hidden">
+        <div class="row-2">
+          <div><label for="designName">Design Name</label><input id="designName" value="My_CAD_Design"></div>
+          <div><label for="shape">Base Shape</label><select id="shape"><option value="box">Box</option><option value="cylinder">Cylinder</option></select></div>
+        </div>
+        <div id="boxFields" class="row-3">
+          <div><label for="length">Length X (mm)</label><input id="length" type="number" value="100" min="0.1" step="any"></div>
+          <div><label for="width">Width Y (mm)</label><input id="width" type="number" value="80" min="0.1" step="any"></div>
+          <div><label for="height">Height Z (mm)</label><input id="height" type="number" value="20" min="0.1" step="any"></div>
+        </div>
+        <div id="cylinderFields" class="row-2 hidden">
+          <div><label for="radius">Radius (mm)</label><input id="radius" type="number" value="25" min="0.1" step="any"></div>
+          <div><label for="cylinderHeight">Height Z (mm)</label><input id="cylinderHeight" type="number" value="50" min="0.1" step="any"></div>
+        </div>
+        <p id="shapeNote" class="note">All units in mm. Box origin is (0, 0, 0).</p>
+
+        <details class="feat">
+          <summary>Draft &amp; Taper</summary>
+          <div class="row-2">
+            <div class="sub-card">
+              <label class="inline-check"><input id="draftEnabled" type="checkbox">Enable Draft</label>
+              <div class="row-2">
+                <div><label for="draftAngle">Angle (deg)</label><input id="draftAngle" type="number" value="1.5" min="0.1" max="44" step="any"></div>
+                <div><label for="draftNeutral">Neutral Face</label><select id="draftNeutral"></select></div>
+              </div>
+            </div>
+            <div class="sub-card">
+              <label class="inline-check"><input id="taperEnabled" type="checkbox">Enable Taper</label>
+              <div class="row-2">
+                <div><label for="taperScale">Scale</label><input id="taperScale" type="number" value="0.85" min="0.1" max="3" step="any"></div>
+                <div><label for="taperAxis">Axis</label><select id="taperAxis"></select></div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="feat">
+          <summary>Shell (Hollow Enclosure)</summary>
+          <label class="inline-check"><input id="shellEnabled" type="checkbox">Enable Shell</label>
+          <div class="row-2">
+            <div><label for="shellWallThickness">Wall Thickness (mm)</label><input id="shellWallThickness" type="number" value="3" min="0.1" step="any"></div>
+            <div><label for="shellOpenFace">Open Face</label><select id="shellOpenFace"></select></div>
+          </div>
+        </details>
+
+        <details class="feat">
+          <summary>Fillet &amp; Chamfer</summary>
+          <div class="row-2">
+            <div class="sub-card">
+              <label class="inline-check"><input id="filletEnabled" type="checkbox">Enable Fillet</label>
+              <div class="row-2">
+                <div><label for="filletRadius">Radius (mm)</label><input id="filletRadius" type="number" value="2" min="0.1" max="50" step="any"></div>
+                <div><label for="filletTarget">Target</label><select id="filletTarget"></select></div>
+              </div>
+            </div>
+            <div class="sub-card">
+              <label class="inline-check"><input id="chamferEnabled" type="checkbox">Enable Chamfer</label>
+              <div class="row-2">
+                <div><label for="chamferDistance">Distance (mm)</label><input id="chamferDistance" type="number" value="1" min="0.1" max="50" step="any"></div>
+                <div><label for="chamferTarget">Target</label><select id="chamferTarget"></select></div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="feat">
+          <summary>Holes, Slots, Cutouts &amp; Finger Cavity</summary>
+          <div class="sub-card">
+            <h4>Circular Through-Holes</h4>
+            <div id="holesContainer"></div>
+            <button type="button" class="btn-sm" onclick="addHole()">+ Add Hole</button>
+          </div>
+          <div id="boxOnlyCuts">
+            <div class="sub-card">
+              <h4>Rounded Slots</h4>
+              <div id="slotsContainer"></div>
+              <button type="button" class="btn-sm" onclick="addSlot()">+ Add Slot</button>
+            </div>
+            <div class="sub-card">
+              <h4>Rectangular Cutouts</h4>
+              <div id="cutoutsContainer"></div>
+              <button type="button" class="btn-sm" onclick="addCutout()">+ Add Cutout</button>
+            </div>
+            <div class="sub-card">
+              <label class="inline-check"><input id="fingerEnabled" type="checkbox">Enable Finger Cavity</label>
+              <div class="row-2">
+                <div><label for="fingerWidth">Width Y (mm)</label><input id="fingerWidth" type="number" value="15" min="0.1" step="any"></div>
+                <div><label for="fingerHeight">Height Z (mm)</label><input id="fingerHeight" type="number" value="12" min="0.1" step="any"></div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="feat">
+          <summary>Advanced Holes (Counterbore, Countersink, Threaded)</summary>
+          <div id="advHolesContainer"></div>
+          <button type="button" class="btn-sm" onclick="addAdvancedHole()">+ Add Advanced Hole</button>
+        </details>
+
+        <details class="feat">
+          <summary>Patterns (Linear / Circular)</summary>
+          <div id="patternsContainer"></div>
+          <button type="button" class="btn-sm" onclick="addPattern()">+ Add Pattern</button>
+        </details>
+
+        <details class="feat">
+          <summary>Mirror Symmetry</summary>
+          <label class="inline-check"><input id="mirrorEnabled" type="checkbox">Enable Mirror</label>
+          <div>
+            <label class="inline-check"><input id="mirrorX" type="checkbox" checked>Across X</label>
+            <label class="inline-check"><input id="mirrorY" type="checkbox">Across Y</label>
+            <label class="inline-check"><input id="mirrorZ" type="checkbox">Across Z</label>
+          </div>
+          <div>
+            <label class="inline-check"><input id="mirHoles" type="checkbox" checked>Holes</label>
+            <label class="inline-check"><input id="mirSlots" type="checkbox" checked>Slots</label>
+            <label class="inline-check"><input id="mirCutouts" type="checkbox">Cutouts</label>
+            <label class="inline-check"><input id="mirAdvHoles" type="checkbox" checked>Adv Holes</label>
+            <label class="inline-check"><input id="mirAdditives" type="checkbox" checked>Additives</label>
+            <label class="inline-check"><input id="mirExtrude" type="checkbox" checked>Extrude</label>
+            <label class="inline-check"><input id="mirCut" type="checkbox" checked>Cut</label>
+            <label class="inline-check"><input id="mirRevolve" type="checkbox">Revolve</label>
+            <label class="inline-check"><input id="mirBosses" type="checkbox" checked>Bosses</label>
+            <label class="inline-check"><input id="mirRibs" type="checkbox" checked>Ribs</label>
+          </div>
+        </details>
+
+        <details class="feat">
+          <summary>Extrusions &amp; Cuts</summary>
+          <div class="sub-card">
+            <h4>Linear Extrusions</h4>
+            <div id="extrudeContainer"></div>
+            <button type="button" class="btn-sm" onclick="addExtrude(false)">+ Add Extrusion</button>
+          </div>
+          <div class="sub-card">
+            <h4>Direct Cuts</h4>
+            <div id="cutContainer"></div>
+            <button type="button" class="btn-sm" onclick="addExtrude(true)">+ Add Cut</button>
+          </div>
+        </details>
+
+        <details class="feat">
+          <summary>Revolve Profiles</summary>
+          <div id="revolveContainer"></div>
+          <button type="button" class="btn-sm" onclick="addRevolve()">+ Add Revolve</button>
+        </details>
+
+        <details class="feat">
+          <summary>Additive Shapes (Cylinder, Cone, Sphere)</summary>
+          <div id="additivesContainer"></div>
+          <button type="button" class="btn-sm" onclick="addAdditive()">+ Add Shape</button>
+        </details>
+
+        <details class="feat">
+          <summary>Mounting Bosses / PCB Standoffs (NEW)</summary>
+          <div id="bossesContainer"></div>
+          <button type="button" class="btn-sm" onclick="addBoss()">+ Add Boss / Standoff</button>
+        </details>
+
+        <details class="feat">
+          <summary>Structural Ribs / Gussets (NEW)</summary>
+          <div id="ribsContainer"></div>
+          <button type="button" class="btn-sm" onclick="addRib()">+ Add Rib / Gusset</button>
+        </details>
+
+        <div class="btn-row" style="margin-top:14px;">
+          <button type="button" id="generateButton" class="btn-emerald" style="flex:1;" onclick="generateFromForm()">Generate 3D Model from Parametric Form</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="resetAllFeatures()">Clear Features</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- RIGHT COLUMN: 3D VIEWPORT + TELEMETRY + ALL 3 FILES -->
+  <div class="sticky-right">
+    <div class="card-panel">
+      <div class="viewer-toolbar">
+        <div class="btn-row" style="margin-top:0;">
+          <button type="button" class="btn-secondary btn-sm" onclick="fitView('iso')">Iso</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="fitView('front')">Front</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="fitView('back')">Back</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="fitView('top')">Top</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="fitView('side')">Side</button>
+        </div>
+        <div class="btn-row" style="margin-top:0;">
+          <select id="shadeMode" class="compact" onchange="updateViewerStyle()">
+            <option value="shaded">Shaded</option>
+            <option value="edges" selected>Shaded + Edges</option>
+            <option value="wireframe">Wireframe</option>
+            <option value="xray">X-Ray</option>
+          </select>
+          <select id="matFinish" class="compact" onchange="updateViewerStyle()">
+            <option value="cadblue">CAD Blue</option>
+            <option value="aluminum">Aluminum</option>
+            <option value="steel">Dark Steel</option>
+            <option value="copper">Copper</option>
+            <option value="resin">Matte White</option>
+          </select>
+          <button type="button" class="btn-secondary btn-sm" onclick="toggleGridAxes()">Grid/Axes</button>
+        </div>
+      </div>
+
+      <div id="viewer"><span class="note">3D CAD Viewport initializing...</span></div>
+
+      <div class="telemetry-grid">
+        <div class="tele-box"><div class="k">Bounding Box</div><div class="v" id="teleBbox">—</div></div>
+        <div class="tele-box"><div class="k">Volume</div><div class="v" id="teleVol">—</div></div>
+        <div class="tele-box"><div class="k">Surface Area</div><div class="v" id="teleArea">—</div></div>
+        <div class="tele-box"><div class="k">Topology</div><div class="v" id="teleTopo">—</div></div>
+      </div>
+
+      <div id="outputBar" class="output-bar hidden">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+          <strong style="color:#6ee7b7; font-size:13.5px;" id="activeDesignTitle">Generated Design</strong>
+          <span class="note" id="activeDesignMode"></span>
+        </div>
+        <div class="output-path" id="activeOutputPath"></div>
+        <div class="dl-grid" id="downloads"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+var API_URL = window.location.protocol === "file:" ? "http://127.0.0.1:8000" : window.location.origin;
+var counters = { hole: 0, slot: 0, cut: 0, add: 0, adv: 0, pat: 0, ext: 0, rev: 0, boss: 0, rib: 0 };
+var currentDesign = null;
+var cachedOutputs = [];
+var allowDeleteOutputs = true;
+var deferredInstallPrompt = null;
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(function() {});
+}
+window.addEventListener("beforeinstallprompt", function(e) {
+  e.preventDefault();
+  deferredInstallPrompt = e;
+  var btn = document.getElementById("installAppBtn");
+  if (btn) btn.classList.remove("hidden");
+});
+async function installPWA() {
+  if (!deferredInstallPrompt) return;
+  deferredInstallPrompt.prompt();
+  await deferredInstallPrompt.userChoice;
+  deferredInstallPrompt = null;
+  document.getElementById("installAppBtn").classList.add("hidden");
+}
+
+window.viewerLoadSTL = null;
+window.viewerFit = null;
+window.viewerUpdateStyle = null;
+window.viewerToggleHelpers = null;
+
+function showBanner(msg, type) {
+  var b = document.getElementById("actionBanner");
+  b.style.display = "block";
+  b.textContent = msg;
+  if (type === "ok") {
+    b.style.background = "rgba(16, 185, 129, 0.14)";
+    b.style.color = "#6ee7b7";
+    b.style.borderBottomColor = "rgba(16, 185, 129, 0.4)";
+  } else if (type === "error") {
+    b.style.background = "rgba(239, 68, 68, 0.14)";
+    b.style.color = "#fca5a5";
+    b.style.borderBottomColor = "rgba(239, 68, 68, 0.4)";
+  } else {
+    b.style.background = "rgba(59, 130, 246, 0.14)";
+    b.style.color = "#93c5fd";
+    b.style.borderBottomColor = "rgba(59, 130, 246, 0.4)";
+  }
+}
+
+function addChatMsg(text, cls) {
+  var log = document.getElementById("chatLog");
+  var div = document.createElement("div");
+  div.className = "chat-msg " + (cls || "system");
+  div.textContent = text;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+}
+
+function switchTab(tabId, btn) {
+  document.querySelectorAll(".tab-pane").forEach(function(el) { el.classList.add("hidden"); });
+  document.querySelectorAll(".tab-btn").forEach(function(el) { el.classList.remove("active"); });
+  document.getElementById(tabId).classList.remove("hidden");
+  if (btn) btn.classList.add("active");
+}
+
+function formatErrorDetail(detail, fallback) {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (Array.isArray(detail)) return detail.map(function(item) {
+    if (typeof item === "string") return item;
+    var loc = Array.isArray(item.loc) ? item.loc.join(".") : "";
+    return loc ? loc + ": " + item.msg : (item.msg || JSON.stringify(item));
+  }).join("; ");
+  if (detail && typeof detail === "object") return detail.message || JSON.stringify(detail);
+  return fallback;
+}
+
+async function readApiJson(response, fallback) {
+  var text = await response.text(), data = {};
+  if (text) {
+    try { data = JSON.parse(text); }
+    catch (e) { if (!response.ok) throw new Error(text || fallback); throw new Error("Invalid JSON from server."); }
+  }
+  if (!response.ok) throw new Error(formatErrorDetail(data.detail, fallback));
+  return data;
+}
+
+function numField(label, id, val, min) {
+  return '<div><label for="' + id + '">' + label + '</label><input id="' + id + '" type="number" value="' + val + '" ' + (min !== undefined && min !== "" ? 'min="' + min + '"' : '') + ' step="any"></div>';
+}
+function getNum(id) { var v = Number(document.getElementById(id).value); if (!Number.isFinite(v)) throw new Error("Invalid number in " + id); return v; }
+function getPos(id) { var v = getNum(id); if (v <= 0) throw new Error(id + " must be > 0"); return v; }
+function getOptNum(id) { var el = document.getElementById(id); if (!el || el.value.trim() === "") return null; var v = Number(el.value); if (!Number.isFinite(v)) throw new Error("Invalid number in " + id); return v; }
+
+// Image attachment handlers
+var dropZone = document.getElementById("imageDropZone");
+dropZone.addEventListener("dragover", function(e) { e.preventDefault(); dropZone.style.background = "rgba(59,130,246,0.2)"; });
+dropZone.addEventListener("dragleave", function() { dropZone.style.background = "rgba(59,130,246,0.06)"; });
+dropZone.addEventListener("drop", function(e) {
+  e.preventDefault(); dropZone.style.background = "rgba(59,130,246,0.06)";
+  if (e.dataTransfer.files.length) {
+    document.getElementById("imageInput").files = e.dataTransfer.files;
+    document.getElementById("imageInput").dispatchEvent(new Event("change"));
+  }
+});
+document.getElementById("imageInput").addEventListener("change", function() {
+  var f = this.files[0];
+  var wrap = document.getElementById("imagePreviewWrap");
+  var img = document.getElementById("imagePreviewImg");
+  if (!f) { clearImage(); return; }
+  if (f.size > 10485760) { showBanner("Image too large (max 10 MB).", "error"); this.value = ""; return; }
+  var r = new FileReader();
+  r.onload = function(e) { img.src = e.target.result; wrap.classList.remove("hidden"); };
+  r.readAsDataURL(f);
+  document.getElementById("imageFileLabel").textContent = f.name;
+  document.getElementById("imageInfoText").textContent = f.name + " (" + Math.round(f.size / 1024) + " KB)";
+});
+function clearImage() {
+  document.getElementById("imageInput").value = "";
+  document.getElementById("imagePreviewWrap").classList.add("hidden");
+  document.getElementById("imageFileLabel").textContent = "None";
+}
+
+function useSamplePrompt(text) {
+  document.getElementById("aiPrompt").value = text;
+  document.getElementById("iterativeMode").checked = false;
+  document.getElementById("aiPrompt").focus();
+}
+
+function newBlankDesign() {
+  currentDesign = null;
+  document.getElementById("iterativeMode").checked = false;
+  document.getElementById("aiPrompt").value = "";
+  clearImage();
+  resetAllFeatures();
+  addChatMsg("Started new design session.", "system");
+}
+
+// ---------- PARAMETRIC FORM OPTIONS ----------
+var OPTIONS = {
+  box: {
+    draftNeutral: [["front","Front (Y=0)"],["back","Back (Y=width)"],["bottom","Bottom (Z=0)"],["top","Top (Z=height)"]],
+    taperAxis: [["z","Z (Bottom to Top)"],["y","Y (Front to Back)"],["x","X (Left to Right)"]],
+    shellFace: [["back","Back (Y=width)"],["front","Front (Y=0)"],["top","Top (Z=height)"],["bottom","Bottom (Z=0)"],["left","Left (X=0)"],["right","Right (X=length)"],["none","None (Closed)"]],
+    filletTarget: [["outer","Outer (all closed edges)"],["vertical","Vertical (4 side edges)"],["top","Top rim"],["bottom","Bottom rim"]],
+    chamferTarget: [["open_rim","Open rim (shell only)"],["outer","Outer (all closed edges)"],["vertical","Vertical (4 side edges)"],["top","Top rim"],["bottom","Bottom rim"]]
+  },
+  cylinder: {
+    draftNeutral: [["bottom","Bottom (Z=0)"],["top","Top (Z=height)"]],
+    taperAxis: [["z","Z (Bottom to Top)"]],
+    shellFace: [["top","Top (Z=height)"],["bottom","Bottom (Z=0)"],["both","Both (Open tube)"],["none","None (Closed)"]],
+    filletTarget: [["outer","Outer circular rims"],["top","Top circular rim"],["bottom","Bottom circular rim"]],
+    chamferTarget: [["open_rim","Open rim (shell only)"],["outer","Outer circular rims"],["top","Top circular rim"],["bottom","Bottom circular rim"]]
+  }
+};
+function populateSelect(id, opts) {
+  var sel = document.getElementById(id), prev = sel.value;
+  sel.innerHTML = "";
+  for (var i = 0; i < opts.length; i++) {
+    var opt = document.createElement("option");
+    opt.value = opts[i][0]; opt.textContent = opts[i][1];
+    sel.appendChild(opt);
+  }
+  sel.value = opts.some(function(p) { return p[0] === prev; }) ? prev : opts[0][0];
+}
+function updateShapeUI() {
+  var shape = document.getElementById("shape").value, isBox = shape === "box";
+  document.getElementById("boxFields").classList.toggle("hidden", !isBox);
+  document.getElementById("cylinderFields").classList.toggle("hidden", isBox);
+  document.getElementById("boxOnlyCuts").classList.toggle("hidden", !isBox);
+  document.getElementById("shapeNote").textContent = isBox ? "All units in mm. Box origin is (0, 0, 0)." : "All units in mm. Cylinder centered at X=0, Y=0.";
+  populateSelect("draftNeutral", OPTIONS[shape].draftNeutral);
+  populateSelect("taperAxis", OPTIONS[shape].taperAxis);
+  populateSelect("shellOpenFace", OPTIONS[shape].shellFace);
+  populateSelect("filletTarget", OPTIONS[shape].filletTarget);
+  populateSelect("chamferTarget", OPTIONS[shape].chamferTarget);
+}
+document.getElementById("shape").addEventListener("change", updateShapeUI);
+document.getElementById("draftEnabled").addEventListener("change", function(e) { if (e.target.checked) document.getElementById("taperEnabled").checked = false; });
+document.getElementById("taperEnabled").addEventListener("change", function(e) { if (e.target.checked) document.getElementById("draftEnabled").checked = false; });
+
+// ---------- DYNAMIC PARAMETRIC CARDS ----------
+function addHole(init) {
+  init = init || {}; var id = ++counters.hole;
+  var mode = (init.z !== undefined && init.z !== null && (init.y === undefined || init.y === null)) ? "xz" : "xy";
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Hole ' + id + '</h4><div class="row-4"><div><label for="holeMode' + id + '">Face</label><select id="holeMode' + id + '"><option value="xy" ' + (mode === "xy" ? "selected" : "") + '>Top (X, Y)</option><option value="xz" ' + (mode === "xz" ? "selected" : "") + '>Front (X, Z)</option></select></div>' + numField("Radius", "holeR" + id, init.radius || 2, "0.1") + numField("X", "holeX" + id, init.x || 10) + numField(mode === "xz" ? "Z" : "Y", "hole2" + id, (mode === "xz" ? init.z : init.y) || 10) + '</div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("holesContainer").appendChild(c);
+  document.getElementById("holeMode" + id).addEventListener("change", function(e) { c.querySelector('label[for="hole2' + id + '"]').textContent = e.target.value === "xz" ? "Z" : "Y"; });
+}
+function addSlot(init) {
+  init = init || {}; var id = ++counters.slot;
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Rounded Slot ' + id + '</h4><div class="row-4">' + numField("Length X", "slotL" + id, init.length || 20, "0.1") + numField("Width Y", "slotW" + id, init.width || 8, "0.1") + numField("X", "slotX" + id, init.x || 15) + numField("Y", "slotY" + id, init.y || 15) + '</div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("slotsContainer").appendChild(c);
+}
+function addCutout(init) {
+  init = init || {}; var id = ++counters.cut;
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Cutout ' + id + '</h4><div class="row-3"><div><label for="cutFace' + id + '">Face</label><select id="cutFace' + id + '"><option value="front" ' + ((init.face || "front") === "front" ? "selected" : "") + '>Front (Y=0)</option><option value="back" ' + (init.face === "back" ? "selected" : "") + '>Back (Y=width)</option></select></div>' + numField("X", "cutX" + id, init.x || 30) + numField("Z", "cutZ" + id, init.z || 70) + numField("Width", "cutW" + id, init.width || 50, "0.1") + numField("Height", "cutH" + id, init.height || 25, "0.1") + numField("Depth", "cutD" + id, init.depth || 5, "0.1") + '</div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("cutoutsContainer").appendChild(c);
+}
+function addAdditive(init) {
+  init = init || {}; var id = ++counters.add; var t = init.type || "cylinder";
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Additive Shape ' + id + '</h4><div class="row-4"><div><label for="addType' + id + '">Type</label><select id="addType' + id + '"><option value="cylinder" ' + (t === "cylinder" ? "selected" : "") + '>Cylinder</option><option value="cone" ' + (t === "cone" ? "selected" : "") + '>Cone</option><option value="sphere" ' + (t === "sphere" ? "selected" : "") + '>Sphere</option></select></div>' + numField("X", "addX" + id, init.x || 50) + numField("Y", "addY" + id, init.y || 35) + numField("Z", "addZ" + id, init.z || 18) + '</div><div id="addDims' + id + '" class="row-3"></div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("additivesContainer").appendChild(c);
+  var sel = document.getElementById("addType" + id);
+  function renderDims(d) {
+    d = d || {}; var box = document.getElementById("addDims" + id);
+    if (sel.value === "cylinder") box.innerHTML = numField("Radius", "addR" + id, d.radius || 5, "0.1") + numField("Height", "addH" + id, d.height || 10, "0.1");
+    else if (sel.value === "cone") box.innerHTML = numField("Bottom R1", "addR1" + id, d.radius1 || 6, "0") + numField("Top R2", "addR2" + id, d.radius2 || 2, "0") + numField("Height", "addH" + id, d.height || 12, "0.1");
+    else box.innerHTML = numField("Radius", "addR" + id, d.radius || 6, "0.1");
+  }
+  sel.addEventListener("change", function() { renderDims(); }); renderDims(init);
+}
+function addAdvancedHole(init) {
+  init = init || {}; var id = ++counters.adv; var ht = init.hole_type || "counterbore"; var ax = init.axis || "z"; var dir = init.direction || "+";
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Advanced Hole ' + id + '</h4><div class="row-3"><div><label for="advType' + id + '">Type</label><select id="advType' + id + '"><option value="counterbore" ' + (ht === "counterbore" ? "selected" : "") + '>Counterbore</option><option value="countersink" ' + (ht === "countersink" ? "selected" : "") + '>Countersink</option><option value="threaded" ' + (ht === "threaded" ? "selected" : "") + '>Threaded</option></select></div><div><label for="advAxis' + id + '">Axis</label><select id="advAxis' + id + '"><option value="z" ' + (ax === "z" ? "selected" : "") + '>Z</option><option value="y" ' + (ax === "y" ? "selected" : "") + '>Y</option><option value="x" ' + (ax === "x" ? "selected" : "") + '>X</option></select></div><div><label for="advDir' + id + '">Direction</label><select id="advDir' + id + '"><option value="+" ' + (dir === "+" ? "selected" : "") + '>+</option><option value="-" ' + (dir === "-" ? "selected" : "") + '>-</option></select></div></div><div class="row-3">' + numField("X", "advX" + id, init.x || 15) + numField("Y", "advY" + id, init.y || 15) + numField("Z", "advZ" + id, init.z || 0) + numField("Bore R", "advR" + id, init.radius || 2, "0.1") + numField("Depth", "advD" + id, init.depth || 10, "0.1") + '</div><div id="advExtra' + id + '" class="row-2"></div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("advHolesContainer").appendChild(c);
+  var sel = document.getElementById("advType" + id);
+  function renderExtra(d) {
+    d = d || {}; var box = document.getElementById("advExtra" + id);
+    if (sel.value === "counterbore") box.innerHTML = numField("CB Radius", "advCbR" + id, d.cb_radius || 4, "0.1") + numField("CB Depth", "advCbD" + id, d.cb_depth || 2, "0.1");
+    else if (sel.value === "countersink") box.innerHTML = numField("CS Radius", "advCsR" + id, d.cs_radius || 4, "0.1") + numField("CS Angle", "advCsA" + id, d.cs_angle || 90, "30");
+    else box.innerHTML = numField("Pitch", "advPitch" + id, d.pitch || 0.8, "0.1") + numField("Nominal R", "advNomR" + id, d.nominal_radius || "");
+  }
+  sel.addEventListener("change", function() { renderExtra(); }); renderExtra(init);
+}
+function addPattern(init) {
+  init = init || {}; var id = ++counters.pat; var pt = init.type || "linear"; var feat = init.feature || "hole"; var pl = init.plane || "xz";
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Pattern ' + id + '</h4><div class="row-3"><div><label for="patType' + id + '">Type</label><select id="patType' + id + '"><option value="linear" ' + (pt === "linear" ? "selected" : "") + '>Linear</option><option value="circular" ' + (pt === "circular" ? "selected" : "") + '>Circular</option></select></div><div><label for="patFeat' + id + '">Feature</label><select id="patFeat' + id + '"><option value="hole" ' + (feat === "hole" ? "selected" : "") + '>Hole</option><option value="front_cutout" ' + (feat === "front_cutout" ? "selected" : "") + '>Front Cutout</option><option value="slot" ' + (feat === "slot" ? "selected" : "") + '>Slot</option></select></div><div><label for="patPlane' + id + '">Plane</label><select id="patPlane' + id + '"><option value="xz" ' + (pl === "xz" ? "selected" : "") + '>X-Z</option><option value="xy" ' + (pl === "xy" ? "selected" : "") + '>X-Y</option></select></div></div><div id="patGeom' + id + '" class="row-3"></div><div id="patFeatDims' + id + '" class="row-3"></div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("patternsContainer").appendChild(c);
+  var typeSel = document.getElementById("patType" + id), featSel = document.getElementById("patFeat" + id), planeSel = document.getElementById("patPlane" + id);
+  function renderGeom(d) {
+    d = d || {}; var box = document.getElementById("patGeom" + id);
+    if (typeSel.value === "linear") {
+      var s2 = planeSel.value === "xz" ? (d.z || 20) : (d.y || 20);
+      box.innerHTML = numField("Start X", "patX" + id, d.x || 20) + numField("Start Y/Z", "pat2" + id, s2) + numField("Count 1", "patC1" + id, d.count_1 || 4, "1") + numField("Spacing 1", "patS1" + id, d.spacing_1 || 15) + numField("Count 2", "patC2" + id, d.count_2 || 1, "1") + numField("Spacing 2", "patS2" + id, d.spacing_2 || 0);
+    } else {
+      box.innerHTML = numField("Center X", "patCX" + id, d.center_x || 0) + numField("Center Y/Z", "patC2nd" + id, d.center_2 || 0) + numField("Pattern R", "patPR" + id, d.pattern_radius || 20, "0.1") + numField("Count", "patCnt" + id, d.count || 6, "2") + numField("Start Deg", "patSA" + id, d.start_angle || 0) + numField("Total Deg", "patTA" + id, d.total_angle || 360, "1");
+    }
+  }
+  function renderFeat(d) {
+    d = d || {}; var box = document.getElementById("patFeatDims" + id);
+    if (featSel.value === "hole") box.innerHTML = numField("Hole R", "patHR" + id, d.radius || 2.5, "0.1");
+    else if (featSel.value === "front_cutout") { planeSel.value = "xz"; box.innerHTML = numField("Width", "patFW" + id, d.width || 10, "0.1") + numField("Height", "patFH" + id, d.height || 5, "0.1") + numField("Depth", "patFD" + id, d.depth || 5, "0.1"); }
+    else { planeSel.value = "xy"; box.innerHTML = numField("Slot L", "patSL" + id, d.length || 16, "0.1") + numField("Slot W", "patSW" + id, d.width || 6, "0.1"); }
+  }
+  typeSel.addEventListener("change", function() { renderGeom(); });
+  featSel.addEventListener("change", function() { renderFeat(); });
+  renderGeom(init); renderFeat(init);
+}
+function addExtrude(isCut, init) {
+  init = init || {}; var id = ++counters.ext; var prof = init.profile || "rectangle"; var op = isCut ? "subtract" : (init.operation || "add"); var ax = init.axis || "z";
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>' + (isCut ? "Cut" : "Extrusion") + ' ' + id + '</h4><div class="row-3"><div><label for="extProf' + id + '">Profile</label><select id="extProf' + id + '"><option value="rectangle" ' + (prof === "rectangle" ? "selected" : "") + '>Rectangle</option><option value="circle" ' + (prof === "circle" ? "selected" : "") + '>Circle</option><option value="polygon" ' + (prof === "polygon" ? "selected" : "") + '>Polygon</option></select></div><div class="' + (isCut ? "hidden" : "") + '"><label for="extOp' + id + '">Operation</label><select id="extOp' + id + '"><option value="add" ' + (op === "add" ? "selected" : "") + '>Add</option><option value="subtract" ' + (op === "subtract" ? "selected" : "") + '>Subtract</option></select></div><div><label for="extAxis' + id + '">Axis</label><select id="extAxis' + id + '"><option value="z" ' + (ax === "z" ? "selected" : "") + '>Z</option><option value="y" ' + (ax === "y" ? "selected" : "") + '>Y</option><option value="x" ' + (ax === "x" ? "selected" : "") + '>X</option></select></div></div><div class="row-4">' + numField("X", "extX" + id, init.x || 0) + numField("Y", "extY" + id, init.y || 0) + numField("Z", "extZ" + id, init.z || 0) + numField("Depth", "extD" + id, init.depth || 10, "0.1") + '</div><div id="extDims' + id + '" class="row-2"></div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById(isCut ? "cutContainer" : "extrudeContainer").appendChild(c);
+  var sel = document.getElementById("extProf" + id);
+  function renderDims(d) {
+    d = d || {}; var box = document.getElementById("extDims" + id);
+    if (sel.value === "circle") box.innerHTML = numField("Radius", "extR" + id, d.radius || 6, "0.1");
+    else if (sel.value === "rectangle") box.innerHTML = numField("Width", "extW" + id, d.width || 16, "0.1") + numField("Height", "extH" + id, d.height || 12, "0.1");
+    else box.innerHTML = '<div style="grid-column:span 2"><label for="extPts' + id + '">Polygon Points [[u,v],...]</label><textarea id="extPts' + id + '" style="min-height:52px">' + JSON.stringify(d.points && d.points.length ? d.points : [[0,0],[16,0],[8,12]]) + '</textarea></div>';
+  }
+  sel.addEventListener("change", function() { renderDims(); }); renderDims(init);
+}
+function addRevolve(init) {
+  init = init || {}; var id = ++counters.rev; var op = init.operation || "add"; var ax = init.axis || "y";
+  var pts = init.profile && init.profile.length ? init.profile : [[0,1.5],[12,1.5],[12,-6],[9,-9],[0,-9]];
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Revolve ' + id + '</h4><div class="row-3"><div><label for="revOp' + id + '">Operation</label><select id="revOp' + id + '"><option value="add" ' + (op === "add" ? "selected" : "") + '>Add</option><option value="subtract" ' + (op === "subtract" ? "selected" : "") + '>Subtract</option></select></div><div><label for="revAxis' + id + '">Axis</label><select id="revAxis' + id + '"><option value="z" ' + (ax === "z" ? "selected" : "") + '>Z</option><option value="y" ' + (ax === "y" ? "selected" : "") + '>Y</option><option value="x" ' + (ax === "x" ? "selected" : "") + '>X</option></select></div>' + numField("Angle", "revAng" + id, init.angle || 360, "1") + '</div><div class="row-3">' + numField("Origin X", "revX" + id, init.x || 0) + numField("Origin Y", "revY" + id, init.y || 0) + numField("Origin Z", "revZ" + id, init.z || 0) + '</div><label for="revPts' + id + '">Profile [[radial, axial], ...]</label><textarea id="revPts' + id + '" style="min-height:52px">' + JSON.stringify(pts) + '</textarea><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("revolveContainer").appendChild(c);
+}
+function addBoss(init) {
+  init = init || {}; var id = ++counters.boss; var ax = init.axis || "z"; var dir = init.direction || "+";
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Boss / Standoff ' + id + '</h4><div class="row-4"><div><label for="bossAx' + id + '">Axis</label><select id="bossAx' + id + '"><option value="z" ' + (ax==="z"?"selected":"") + '>Z</option><option value="y" ' + (ax==="y"?"selected":"") + '>Y</option><option value="x" ' + (ax==="x"?"selected":"") + '>X</option></select></div><div><label for="bossDir' + id + '">Dir</label><select id="bossDir' + id + '"><option value="+" ' + (dir==="+"?"selected":"") + '>+</option><option value="-" ' + (dir==="-"?"selected":"") + '>-</option></select></div>' + numField("Outer R", "bossOR" + id, init.outer_radius || 4, "0.1") + numField("Inner R (0=solid)", "bossIR" + id, init.inner_radius || 1.4, "0") + '</div><div class="row-4">' + numField("X", "bossX" + id, init.x || 10) + numField("Y", "bossY" + id, init.y || 10) + numField("Z", "bossZ" + id, init.z || 2) + numField("Height", "bossH" + id, init.height || 10, "0.1") + '</div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("bossesContainer").appendChild(c);
+}
+function addRib(init) {
+  init = init || {}; var id = ++counters.rib; var ax = init.axis || "x";
+  var c = document.createElement("div"); c.className = "sub-card"; c.dataset.id = id;
+  c.innerHTML = '<h4>Rib / Gusset ' + id + '</h4><div class="row-4"><div><label for="ribAx' + id + '">Axis</label><select id="ribAx' + id + '"><option value="x" ' + (ax==="x"?"selected":"") + '>X</option><option value="y" ' + (ax==="y"?"selected":"") + '>Y</option></select></div>' + numField("Length", "ribL" + id, init.length || 20, "0.1") + numField("Width", "ribW" + id, init.width || 4, "0.1") + numField("Height", "ribH" + id, init.height || 20, "0.1") + '</div><div class="row-4">' + numField("X", "ribX" + id, init.x || 10) + numField("Y", "ribY" + id, init.y || 10) + numField("Z", "ribZ" + id, init.z || 5) + '<div><label class="inline-check" style="margin-top:26px;"><input id="ribTap' + id + '" type="checkbox" ' + (init.tapered !== false ? "checked" : "") + '>Triangular</label></div></div><div class="btn-row"><button type="button" class="btn-danger btn-sm" onclick="this.closest(\'.sub-card\').remove()">Remove</button></div>';
+  document.getElementById("ribsContainer").appendChild(c);
+}
+
+function collectExtrudeList(containerId, isCut) {
+  var out = [];
+  document.querySelectorAll("#" + containerId + " .sub-card").forEach(function(c) {
+    var id = c.dataset.id; var profile = document.getElementById("extProf" + id).value;
+    var item = { profile: profile, operation: isCut ? "subtract" : document.getElementById("extOp" + id).value, axis: document.getElementById("extAxis" + id).value, x: getNum("extX" + id), y: getNum("extY" + id), z: getNum("extZ" + id), depth: getPos("extD" + id), points: [] };
+    if (profile === "circle") item.radius = getPos("extR" + id);
+    else if (profile === "rectangle") { item.width = getPos("extW" + id); item.height = getPos("extH" + id); }
+    else item.points = JSON.parse(document.getElementById("extPts" + id).value);
+    out.push(item);
+  });
+  return out;
+}
+
+function collectDesign() {
+  var design_name = document.getElementById("designName").value.trim() || "My_CAD_Model";
+  var shape = document.getElementById("shape").value;
+  var dimensions = shape === "box" ? { length: getPos("length"), width: getPos("width"), height: getPos("height") } : { radius: getPos("radius"), height: getPos("cylinderHeight") };
+  var holes = [];
+  document.querySelectorAll("#holesContainer .sub-card").forEach(function(c) {
+    var id = c.dataset.id, mode = document.getElementById("holeMode" + id).value;
+    var h = { radius: getPos("holeR" + id), x: getNum("holeX" + id) };
+    if (mode === "xz") h.z = getNum("hole2" + id); else h.y = getNum("hole2" + id);
+    holes.push(h);
+  });
+  var slots = [];
+  if (shape === "box") document.querySelectorAll("#slotsContainer .sub-card").forEach(function(c) { var id = c.dataset.id; slots.push({ length: getPos("slotL" + id), width: getPos("slotW" + id), x: getNum("slotX" + id), y: getNum("slotY" + id) }); });
+  var front_cutouts = [];
+  if (shape === "box") document.querySelectorAll("#cutoutsContainer .sub-card").forEach(function(c) { var id = c.dataset.id; front_cutouts.push({ face: document.getElementById("cutFace" + id).value, x: getNum("cutX" + id), z: getNum("cutZ" + id), width: getPos("cutW" + id), height: getPos("cutH" + id), depth: getPos("cutD" + id) }); });
+  var additive_shapes = [];
+  document.querySelectorAll("#additivesContainer .sub-card").forEach(function(c) {
+    var id = c.dataset.id, type = document.getElementById("addType" + id).value;
+    var item = { type: type, x: getNum("addX" + id), y: getNum("addY" + id), z: getNum("addZ" + id) };
+    if (type === "cylinder") { item.radius = getPos("addR" + id); item.height = getPos("addH" + id); }
+    else if (type === "cone") { item.radius1 = getNum("addR1" + id); item.radius2 = getNum("addR2" + id); item.height = getPos("addH" + id); }
+    else item.radius = getPos("addR" + id);
+    additive_shapes.push(item);
+  });
+  var advanced_holes = [];
+  document.querySelectorAll("#advHolesContainer .sub-card").forEach(function(c) {
+    var id = c.dataset.id, ht = document.getElementById("advType" + id).value;
+    var ah = { hole_type: ht, axis: document.getElementById("advAxis" + id).value, direction: document.getElementById("advDir" + id).value, x: getNum("advX" + id), y: getNum("advY" + id), z: getNum("advZ" + id), radius: getPos("advR" + id), depth: getPos("advD" + id) };
+    if (ht === "counterbore") { ah.cb_radius = getPos("advCbR" + id); ah.cb_depth = getPos("advCbD" + id); }
+    else if (ht === "countersink") { ah.cs_radius = getPos("advCsR" + id); ah.cs_angle = getPos("advCsA" + id); }
+    else { ah.pitch = getPos("advPitch" + id); var nr = getOptNum("advNomR" + id); if (nr !== null) ah.nominal_radius = nr; }
+    advanced_holes.push(ah);
+  });
+  var patterns = [];
+  document.querySelectorAll("#patternsContainer .sub-card").forEach(function(c) {
+    var id = c.dataset.id, type = document.getElementById("patType" + id).value, feature = document.getElementById("patFeat" + id).value, plane = document.getElementById("patPlane" + id).value;
+    var p = { type: type, feature: feature, plane: plane };
+    if (type === "linear") { p.x = getNum("patX" + id); if (plane === "xz") p.z = getNum("pat2" + id); else p.y = getNum("pat2" + id); p.count_1 = Math.round(getPos("patC1" + id)); p.spacing_1 = getNum("patS1" + id); p.count_2 = Math.round(getPos("patC2" + id)); p.spacing_2 = getNum("patS2" + id); }
+    else { p.center_x = getNum("patCX" + id); p.center_2 = getNum("patC2nd" + id); p.pattern_radius = getPos("patPR" + id); p.count = Math.round(getPos("patCnt" + id)); p.start_angle = getNum("patSA" + id); p.total_angle = getPos("patTA" + id); }
+    if (feature === "hole") p.radius = getPos("patHR" + id);
+    else if (feature === "front_cutout") { p.width = getPos("patFW" + id); p.height = getPos("patFH" + id); p.depth = getPos("patFD" + id); }
+    else { p.length = getPos("patSL" + id); p.width = getPos("patSW" + id); }
+    patterns.push(p);
+  });
+  var revolve = [];
+  document.querySelectorAll("#revolveContainer .sub-card").forEach(function(c) {
+    var id = c.dataset.id;
+    revolve.push({ operation: document.getElementById("revOp" + id).value, axis: document.getElementById("revAxis" + id).value, angle: getPos("revAng" + id), x: getNum("revX" + id), y: getNum("revY" + id), z: getNum("revZ" + id), profile: JSON.parse(document.getElementById("revPts" + id).value) });
+  });
+  var bosses = [];
+  document.querySelectorAll("#bossesContainer .sub-card").forEach(function(c) {
+    var id = c.dataset.id;
+    bosses.push({ axis: document.getElementById("bossAx" + id).value, direction: document.getElementById("bossDir" + id).value, x: getNum("bossX" + id), y: getNum("bossY" + id), z: getNum("bossZ" + id), outer_radius: getPos("bossOR" + id), inner_radius: getNum("bossIR" + id), height: getPos("bossH" + id) });
+  });
+  var ribs = [];
+  document.querySelectorAll("#ribsContainer .sub-card").forEach(function(c) {
+    var id = c.dataset.id;
+    ribs.push({ axis: document.getElementById("ribAx" + id).value, x: getNum("ribX" + id), y: getNum("ribY" + id), z: getNum("ribZ" + id), length: getPos("ribL" + id), width: getPos("ribW" + id), height: getPos("ribH" + id), tapered: document.getElementById("ribTap" + id).checked });
+  });
+
+  var mirEnabled = document.getElementById("mirrorEnabled").checked;
+  var planes = [];
+  if (document.getElementById("mirrorX").checked) planes.push("x");
+  if (document.getElementById("mirrorY").checked) planes.push("y");
+  if (document.getElementById("mirrorZ").checked) planes.push("z");
+  if (mirEnabled && !planes.length) throw new Error("Select at least one Mirror plane.");
+
+  return {
+    mode: "parametric", design_name: design_name, shape: shape, dimensions: dimensions, unit: "mm",
+    features: {
+      draft: { enabled: document.getElementById("draftEnabled").checked, angle: document.getElementById("draftEnabled").checked ? getPos("draftAngle") : 1.5, neutral_face: document.getElementById("draftNeutral").value },
+      taper: { enabled: document.getElementById("taperEnabled").checked, scale: document.getElementById("taperEnabled").checked ? getPos("taperScale") : 0.85, axis: document.getElementById("taperAxis").value },
+      shell: { enabled: document.getElementById("shellEnabled").checked, wall_thickness: document.getElementById("shellEnabled").checked ? getPos("shellWallThickness") : 3.0, open_face: document.getElementById("shellOpenFace").value },
+      holes: holes, slots: slots, front_cutouts: front_cutouts,
+      finger_cavity: (shape === "box" && document.getElementById("fingerEnabled").checked) ? { enabled: true, width: getPos("fingerWidth"), height: getPos("fingerHeight") } : null,
+      advanced_holes: advanced_holes, patterns: patterns,
+      mirror: { enabled: mirEnabled, planes: planes.length ? planes : ["x"], include_holes: document.getElementById("mirHoles").checked, include_slots: document.getElementById("mirSlots").checked, include_cutouts: document.getElementById("mirCutouts").checked, include_advanced_holes: document.getElementById("mirAdvHoles").checked, include_additives: document.getElementById("mirAdditives").checked, include_extrude: document.getElementById("mirExtrude").checked, include_cut: document.getElementById("mirCut").checked, include_revolve: document.getElementById("mirRevolve").checked, include_bosses: document.getElementById("mirBosses").checked, include_ribs: document.getElementById("mirRibs").checked },
+      extrude: collectExtrudeList("extrudeContainer", false),
+      cut: collectExtrudeList("cutContainer", true),
+      revolve: revolve, additive_shapes: additive_shapes, bosses: bosses, ribs: ribs,
+      fillet: { enabled: document.getElementById("filletEnabled").checked, radius: Number(document.getElementById("filletRadius").value), target: document.getElementById("filletTarget").value },
+      chamfer: { enabled: document.getElementById("chamferEnabled").checked, distance: document.getElementById("chamferEnabled").checked ? getPos("chamferDistance") : 1.0, target: document.getElementById("chamferTarget").value }
+    }
+  };
+}
+
+function resetAllFeatures() {
+  ["holesContainer","slotsContainer","cutoutsContainer","additivesContainer","advHolesContainer","patternsContainer","extrudeContainer","cutContainer","revolveContainer","bossesContainer","ribsContainer"].forEach(function(id) { document.getElementById(id).innerHTML = ""; });
+  ["draftEnabled","taperEnabled","shellEnabled","filletEnabled","chamferEnabled","fingerEnabled","mirrorEnabled"].forEach(function(id) { document.getElementById(id).checked = false; });
+}
+
+function syncDesignToEditors(design) {
+  currentDesign = design;
+  document.getElementById("codeDesignName").value = design.design_name || "CAD_Model";
+  if (design.mode === "freecad_script") {
+    document.getElementById("codeModeBadge").value = "freecad_script";
+    document.getElementById("codeEditor").value = design.script || "";
+    return;
+  }
+  document.getElementById("codeModeBadge").value = "parametric";
+  document.getElementById("codeEditor").value = JSON.stringify(design, null, 2);
+  applyDesignToForm(design);
+}
+
+function applyDesignToForm(design) {
+  resetAllFeatures();
+  var dims = design.dimensions || {}; var f = design.features || {};
+  document.getElementById("designName").value = design.design_name || "CAD_Model";
+  document.getElementById("shape").value = design.shape || "box";
+  updateShapeUI();
+  if (design.shape === "cylinder") { document.getElementById("radius").value = dims.radius || 25; document.getElementById("cylinderHeight").value = dims.height || 50; }
+  else { document.getElementById("length").value = dims.length || 100; document.getElementById("width").value = dims.width || 80; document.getElementById("height").value = dims.height || 20; }
+  if (f.draft) { document.getElementById("draftEnabled").checked = !!f.draft.enabled; if (f.draft.angle) document.getElementById("draftAngle").value = f.draft.angle; if (f.draft.neutral_face) document.getElementById("draftNeutral").value = f.draft.neutral_face; }
+  if (f.taper) { document.getElementById("taperEnabled").checked = !!f.taper.enabled; if (f.taper.scale) document.getElementById("taperScale").value = f.taper.scale; if (f.taper.axis) document.getElementById("taperAxis").value = f.taper.axis; }
+  if (f.shell) { document.getElementById("shellEnabled").checked = !!f.shell.enabled; if (f.shell.wall_thickness) document.getElementById("shellWallThickness").value = f.shell.wall_thickness; if (f.shell.open_face) document.getElementById("shellOpenFace").value = f.shell.open_face; }
+  if (f.fillet) { document.getElementById("filletEnabled").checked = !!f.fillet.enabled; if (f.fillet.radius) document.getElementById("filletRadius").value = String(Number(f.fillet.radius)); if (f.fillet.target) document.getElementById("filletTarget").value = f.fillet.target; }
+  if (f.chamfer) { document.getElementById("chamferEnabled").checked = !!f.chamfer.enabled; if (f.chamfer.distance) document.getElementById("chamferDistance").value = f.chamfer.distance; if (f.chamfer.target) document.getElementById("chamferTarget").value = f.chamfer.target; }
+  if (f.finger_cavity && f.finger_cavity.enabled !== false) { document.getElementById("fingerEnabled").checked = true; document.getElementById("fingerWidth").value = f.finger_cavity.width || 15; document.getElementById("fingerHeight").value = f.finger_cavity.height || 12; }
+  if (f.mirror) {
+    document.getElementById("mirrorEnabled").checked = !!f.mirror.enabled;
+    var pls = f.mirror.planes || ["x"];
+    document.getElementById("mirrorX").checked = pls.indexOf("x") >= 0;
+    document.getElementById("mirrorY").checked = pls.indexOf("y") >= 0;
+    document.getElementById("mirrorZ").checked = pls.indexOf("z") >= 0;
+    document.getElementById("mirHoles").checked = f.mirror.include_holes !== false;
+    document.getElementById("mirSlots").checked = f.mirror.include_slots !== false;
+    document.getElementById("mirCutouts").checked = !!f.mirror.include_cutouts;
+    document.getElementById("mirAdvHoles").checked = f.mirror.include_advanced_holes !== false;
+    document.getElementById("mirAdditives").checked = f.mirror.include_additives !== false;
+    document.getElementById("mirExtrude").checked = f.mirror.include_extrude !== false;
+    document.getElementById("mirCut").checked = f.mirror.include_cut !== false;
+    document.getElementById("mirRevolve").checked = !!f.mirror.include_revolve;
+    document.getElementById("mirBosses").checked = f.mirror.include_bosses !== false;
+    document.getElementById("mirRibs").checked = f.mirror.include_ribs !== false;
+  }
+  (f.holes || []).forEach(addHole);
+  (f.slots || []).forEach(addSlot);
+  (f.front_cutouts || []).forEach(addCutout);
+  (f.additive_shapes || []).forEach(addAdditive);
+  (f.advanced_holes || []).forEach(addAdvancedHole);
+  (f.patterns || []).forEach(addPattern);
+  (f.extrude || []).forEach(function(ex) { addExtrude(false, ex); });
+  (f.cut || []).forEach(function(ct) { addExtrude(true, ct); });
+  (f.revolve || []).forEach(addRevolve);
+  (f.bosses || []).forEach(addBoss);
+  (f.ribs || []).forEach(addRib);
+}
+
+var PRESETS = {
+  monitor: { mode: "parametric", design_name: "Patient_Monitor_Enclosure", shape: "box", dimensions: { length: 280, width: 100, height: 220 }, unit: "mm",
+    features: { draft: { enabled: true, angle: 1.5, neutral_face: "front" }, shell: { enabled: true, wall_thickness: 3.0, open_face: "back" },
+      front_cutouts: [{ face: "front", x: 30, z: 75, width: 220, height: 120, depth: 6 }, { face: "front", x: 30, z: 20, width: 165, height: 36, depth: 1.5 }],
+      patterns: [{ type: "linear", feature: "hole", plane: "xz", x: 50, z: 38, radius: 4.0, count_1: 5, spacing_1: 30, count_2: 1, spacing_2: 0 }],
+      advanced_holes: [{ hole_type: "counterbore", axis: "y", direction: "+", x: 16, y: 0, z: 204, radius: 1.7, depth: 6.0, cb_radius: 3.2, cb_depth: 1.5 }],
+      extrude: [{ profile: "rectangle", operation: "add", axis: "z", x: 85, y: 35, z: 217, width: 16, height: 24, depth: 15 }, { profile: "rectangle", operation: "add", axis: "z", x: 85, y: 35, z: 226, width: 110, height: 24, depth: 6 }],
+      revolve: [{ operation: "add", axis: "y", x: 230, y: 0, z: 38, angle: 360, profile: [[0,1.5],[12,1.5],[12,-6],[9,-9],[0,-9]] }],
+      mirror: { enabled: true, planes: ["x"], include_holes: false, include_slots: false, include_cutouts: false, include_advanced_holes: true, include_additives: true, include_extrude: true, include_cut: true, include_revolve: false },
+      fillet: { enabled: true, radius: 2, target: "outer" }, chamfer: { enabled: false, distance: 1, target: "open_rim" } } },
+  flange: { mode: "parametric", design_name: "Cylinder_Flange_Housing", shape: "cylinder", dimensions: { radius: 35, height: 55 }, unit: "mm",
+    features: { shell: { enabled: true, wall_thickness: 4.0, open_face: "top" },
+      patterns: [{ type: "circular", feature: "hole", plane: "xy", center_x: 0, center_2: 0, pattern_radius: 20, count: 6, start_angle: 0, total_angle: 360, radius: 2.5 }],
+      cut: [{ profile: "circle", operation: "subtract", axis: "z", x: 0, y: 0, z: -1, depth: 10, radius: 8 }],
+      extrude: [{ profile: "rectangle", operation: "add", axis: "z", x: 30, y: -10, z: 4, width: 16, height: 20, depth: 8 }],
+      mirror: { enabled: true, planes: ["x"], include_holes: false, include_slots: false, include_cutouts: false, include_advanced_holes: true, include_additives: true, include_extrude: true, include_cut: false, include_revolve: false },
+      fillet: { enabled: true, radius: 3, target: "outer" }, chamfer: { enabled: true, distance: 1.0, target: "open_rim" } } },
+  taper: { mode: "parametric", design_name: "Tapered_Sensor_Block", shape: "box", dimensions: { length: 90, width: 60, height: 30 }, unit: "mm",
+    features: { taper: { enabled: true, scale: 0.85, axis: "z" },
+      slots: [{ length: 22, width: 8, x: 34, y: 26 }],
+      advanced_holes: [{ hole_type: "countersink", axis: "z", direction: "-", x: 22, y: 18, z: 30, radius: 2.0, depth: 18, cs_radius: 4.2, cs_angle: 90 }, { hole_type: "threaded", axis: "z", direction: "-", x: 68, y: 18, z: 30, radius: 2.5, depth: 16, pitch: 1.0, nominal_radius: 3.0 }],
+      cut: [{ profile: "polygon", operation: "subtract", axis: "z", x: 16, y: 36, z: 25, depth: 6, points: [[0,0],[16,0],[8,12]] }],
+      additive_shapes: [{ type: "cone", x: 66, y: 42, z: 28, radius1: 7, radius2: 4, height: 10 }],
+      fillet: { enabled: false, radius: 2, target: "outer" }, chamfer: { enabled: true, distance: 1.5, target: "bottom" } } }
+};
+
+function loadPreset(key) {
+  var p = PRESETS[key]; if (!p) return;
+  syncDesignToEditors(p);
+  addChatMsg("Loaded preset: " + p.design_name + ". Building 3D model...", "system");
+  runGenerateCADRequest(p);
+}
+
+// ---------- PRESENT GENERATED RESULT ----------
+async function presentBuildResult(data) {
+  if (data.design) {
+    syncDesignToEditors(data.design);
+    document.getElementById("iterativeMode").checked = true;
+  }
+  document.getElementById("outputBar").classList.remove("hidden");
+  document.getElementById("activeDesignTitle").textContent = data.design_name;
+  document.getElementById("activeDesignMode").textContent = "Mode: " + (data.mode || "parametric");
+  document.getElementById("activeOutputPath").textContent = "Saved to Output Folder: " + (data.output_folder || "Dynamic_Output");
+
+  var dlEl = document.getElementById("downloads");
+  dlEl.innerHTML = "";
+  [
+    ["FCStd", "⬇ .FCStd", "dl-btn"],
+    ["STEP", "⬇ .STEP", "dl-btn"],
+    ["STL", "⬇ .STL", "dl-btn"],
+  ].forEach(function(item) {
+    var a = document.createElement("a");
+    a.href = data.download_urls[item[0]];
+    a.textContent = item[1];
+    a.className = item[2];
+    dlEl.appendChild(a);
+  });
+  var zipA = document.createElement("a");
+  zipA.href = data.zip_url || ("/outputs/" + data.design_name + "/zip");
+  zipA.textContent = "📦 All 3 (.ZIP)";
+  zipA.className = "dl-btn zip";
+  dlEl.appendChild(zipA);
+
+  if (data.metrics) updateTelemetry(data.metrics);
+  if (typeof window.viewerLoadSTL === "function") {
+    await window.viewerLoadSTL(data.preview_url);
+  }
+  await refreshOutputs();
+}
+
+function updateTelemetry(m) {
+  if (!m) return;
+  var bb = m.bbox || {};
+  document.getElementById("teleBbox").textContent =
+    (bb.x_size || 0).toFixed(1) + " × " + (bb.y_size || 0).toFixed(1) + " × " + (bb.z_size || 0).toFixed(1) + " mm";
+  var cm3 = (m.volume_mm3 || 0) / 1000.0;
+  document.getElementById("teleVol").textContent = cm3 >= 1 ? (cm3.toFixed(2) + " cm³") : ((m.volume_mm3 || 0).toFixed(1) + " mm³");
+  document.getElementById("teleArea").textContent = ((m.surface_area_mm2 || 0) / 100.0).toFixed(2) + " cm²";
+  document.getElementById("teleTopo").textContent = (m.solids_count || 1) + "S / " + (m.faces_count || 0) + "F / " + (m.edges_count || 0) + "E";
+}
+
+// ---------- PRIMARY 1-CLICK PROMPT -> 3D PIPELINE ----------
+async function promptToCAD(autoGenerate) {
+  var prompt = document.getElementById("aiPrompt").value.trim();
+  var fileInput = document.getElementById("imageInput");
+  var imgFile = fileInput.files[0];
+  if (!imgFile && prompt.length < 3) {
+    showBanner("Enter a 3D CAD prompt or attach a reference image.", "error");
+    return;
+  }
+  var model = document.getElementById("aiModelSelect").value;
+  var forceMode = document.getElementById("forceModeSelect").value;
+  var iterative = document.getElementById("iterativeMode").checked && currentDesign;
+
+  var btn = document.getElementById("promptBuildBtn");
+  var previewBtn = document.getElementById("interpretOnlyBtn");
+  var statusEl = document.getElementById("aiStatus");
+  btn.disabled = true; previewBtn.disabled = true;
+
+  var sec = 0;
+  var timer = setInterval(function() {
+    sec++;
+    statusEl.textContent = (autoGenerate ? "AI designing & FreeCAD building... (" : "AI interpreting... (") + sec + "s)";
+  }, 1000);
+
+  addChatMsg("You: " + (prompt || "[Reference Image]") + (iterative ? " (editing current model)" : ""), "user");
+  showBanner(autoGenerate ? "Generating 3D design with Gemini + Headless FreeCAD..." : "Interpreting design with Gemini...", "info");
+
+  try {
+    var data;
+    if (imgFile) {
+      var fd = new FormData();
+      fd.append("file", imgFile);
+      fd.append("prompt", prompt);
+      fd.append("model", model);
+      fd.append("force_mode", forceMode);
+      if (iterative) fd.append("current_design_json", JSON.stringify(currentDesign));
+      var ep = autoGenerate ? "/prompt-image-to-cad" : "/interpret-image";
+      var res = await fetch(API_URL + ep, { method: "POST", body: fd });
+      data = await readApiJson(res, "Image CAD generation failed.");
+    } else {
+      var ep2 = autoGenerate ? "/prompt-to-cad" : "/interpret-design";
+      var res2 = await fetch(API_URL + ep2, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: prompt,
+          model: model,
+          force_mode: forceMode,
+          current_design: iterative ? currentDesign : null
+        })
+      });
+      data = await readApiJson(res2, "Prompt CAD generation failed.");
+    }
+
+    if (data.status === "needs_clarification") {
+      var qs = (data.questions || []).join(" | ");
+      addChatMsg("AI needs clarification: " + qs, "error");
+      showBanner("Clarification needed: " + qs, "error");
+      statusEl.textContent = "Needs more detail.";
+      return;
+    }
+
+    if (data.design_notes) addChatMsg("AI Engineer: " + data.design_notes, "system");
+    if (data.repair_log && data.repair_log.length) {
+      addChatMsg("Auto-healed geometry after " + data.repair_log.length + " repair(s).", "system");
+    }
+
+    if (autoGenerate) {
+      await presentBuildResult(data);
+      addChatMsg("Built " + data.design_name + " (.FCStd, .STEP, .STL) in Output Folder (" + sec + "s).", "success");
+      showBanner("Success! Saved .FCStd, .STEP, and .STL for " + data.design_name, "ok");
+      statusEl.textContent = "Completed in " + sec + "s.";
+    } else {
+      syncDesignToEditors(data.design);
+      switchTab("tabCode", document.querySelector('[data-tab="tabCode"]'));
+      addChatMsg("Previewed " + (data.design.mode || "parametric") + " code/JSON in Code tab.", "success");
+      showBanner("Design interpreted into JSON/Script tab. Review and click Build.", "ok");
+      statusEl.textContent = "Preview ready (" + sec + "s).";
+    }
+  } catch (err) {
+    addChatMsg("ERROR: " + err.message, "error");
+    showBanner("ERROR: " + err.message, "error");
+    statusEl.textContent = "Failed: " + err.message;
+  } finally {
+    clearInterval(timer);
+    btn.disabled = false; previewBtn.disabled = false;
+  }
+}
+
+async function runGenerateCADRequest(payload) {
+  var btn = document.getElementById("generateButton");
+  if (btn) btn.disabled = true;
+  showBanner("Building in Headless FreeCAD 26.3...", "info");
+  try {
+    var res = await fetch(API_URL + "/generate-cad", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    var data = await readApiJson(res, "FreeCAD generation failed.");
+    await presentBuildResult(data);
+    addChatMsg("Generated all 3 files: " + data.design_name, "success");
+    showBanner("Success! Saved .FCStd, .STEP, and .STL for " + data.design_name, "ok");
+  } catch (err) {
+    addChatMsg("ERROR: " + err.message, "error");
+    showBanner("ERROR: " + err.message, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function generateFromForm() {
+  try {
+    var d = collectDesign();
+    runGenerateCADRequest(d);
+  } catch (err) {
+    showBanner("Form error: " + err.message, "error");
+  }
+}
+
+function exportFormToCode() {
+  try {
+    var d = collectDesign();
+    document.getElementById("codeDesignName").value = d.design_name;
+    document.getElementById("codeModeBadge").value = "parametric";
+    document.getElementById("codeEditor").value = JSON.stringify(d, null, 2);
+    document.getElementById("codeStatus").textContent = "Loaded current parametric form JSON.";
+  } catch (err) {
+    document.getElementById("codeStatus").textContent = "Error: " + err.message;
+  }
+}
+
+function loadCodeJsonToForm() {
+  try {
+    var raw = document.getElementById("codeEditor").value.trim();
+    var parsed = JSON.parse(raw);
+    var d = parsed.design ? parsed.design : parsed;
+    syncDesignToEditors(d);
+    switchTab("tabForm", document.querySelector('[data-tab="tabForm"]'));
+    showBanner("JSON applied to Parametric Form.", "ok");
+  } catch (err) {
+    document.getElementById("codeStatus").textContent = "Not valid Parametric JSON: " + err.message;
+  }
+}
+
+function buildFromCodeEditor() {
+  var raw = document.getElementById("codeEditor").value.trim();
+  if (!raw) { showBanner("Code/JSON editor is empty.", "error"); return; }
+  var mode = document.getElementById("codeModeBadge").value;
+  var name = document.getElementById("codeDesignName").value.trim() || "Custom_CAD_Part";
+  try {
+    if (raw.startsWith("{")) {
+      var parsed = JSON.parse(raw);
+      runGenerateCADRequest(parsed.design ? parsed.design : parsed);
+    } else {
+      runGenerateCADRequest({ mode: "freecad_script", design_name: name, unit: "mm", script: raw, allow_multi_solid: false });
+    }
+  } catch (err) {
+    showBanner("Code/JSON parse error: " + err.message, "error");
+  }
+}
+
+// ---------- OUTPUT FOLDER BROWSER ----------
+async function refreshOutputs() {
+  try {
+    var res = await fetch(API_URL + "/outputs");
+    var data = await readApiJson(res, "Could not list outputs.");
+    cachedOutputs = data.items || [];
+    document.getElementById("outputCountBadge").textContent = cachedOutputs.length;
+    document.getElementById("outputFolderBanner").textContent = "Output Folder: " + data.output_folder + " (" + cachedOutputs.length + " models)";
+    renderOutputsList();
+  } catch (err) {
+    document.getElementById("outputFolderBanner").textContent = "Could not load outputs: " + err.message;
+  }
+}
+
+function renderOutputsList() {
+  var q = (document.getElementById("outputSearch").value || "").trim().toLowerCase();
+  var list = document.getElementById("outputsList");
+  list.innerHTML = "";
+  var filtered = cachedOutputs.filter(function(it) { return !q || it.design_name.toLowerCase().indexOf(q) >= 0; });
+  if (!filtered.length) {
+    list.innerHTML = '<div class="note">No CAD models found in Output Folder yet.</div>';
+    return;
+  }
+  filtered.slice(0, 60).forEach(function(it) {
+    var card = document.createElement("div");
+    card.className = "output-item";
+    var badges = ["FCStd","STEP","STL"].map(function(fmt) {
+      if (!it.formats[fmt]) return "";
+      var kb = Math.max(1, Math.round(it.formats[fmt].size_bytes / 1024));
+      return '<span class="fmt-badge">' + fmt + ' ' + kb + 'KB</span>';
+    }).join("");
+    card.innerHTML =
+      '<div><div class="output-item-title">' + it.design_name + '</div><div class="output-item-meta">' + it.updated_iso + ' &nbsp;|&nbsp; ' + badges + '</div></div>' +
+      '<div class="btn-row" style="margin-top:0;">' +
+        (it.preview_url ? '<button type="button" class="btn-sm" onclick="previewOutputModel(\'' + it.design_name + '\')">Preview 3D</button>' : '') +
+        '<a class="dl-btn btn-sm" style="padding:6px 10px;" href="' + it.zip_url + '">ZIP</a>' +
+        (allowDeleteOutputs ? '<button type="button" class="btn-danger btn-sm" onclick="deleteOutputModel(\'' + it.design_name + '\')">Del</button>' : '') +
+      '</div>';
+    list.appendChild(card);
+  });
+}
+
+async function previewOutputModel(name) {
+  var item = cachedOutputs.find(function(x) { return x.design_name === name; });
+  if (!item || !item.preview_url) return;
+  await presentBuildResult({
+    design_name: item.design_name,
+    mode: "saved_output",
+    output_folder: document.getElementById("outputFolderBanner").textContent.replace("Output Folder: ", ""),
+    download_urls: item.download_urls,
+    zip_url: item.zip_url,
+    preview_url: item.preview_url
+  });
+}
+
+async function deleteOutputModel(name) {
+  if (!confirm("Delete .FCStd, .STEP, and .STL for " + name + "?")) return;
+  try {
+    var res = await fetch(API_URL + "/outputs/" + encodeURIComponent(name), { method: "DELETE" });
+    await readApiJson(res, "Delete failed");
+    await refreshOutputs();
+  } catch (err) {
+    showBanner("Delete failed: " + err.message, "error");
+  }
+}
+
+function fitView(v) { if (typeof window.viewerFit === "function") window.viewerFit(v); }
+function updateViewerStyle() { if (typeof window.viewerUpdateStyle === "function") window.viewerUpdateStyle(); }
+function toggleGridAxes() { if (typeof window.viewerToggleHelpers === "function") window.viewerToggleHelpers(); }
+
+async function checkBackend() {
+  var b = document.getElementById("sysBanner");
+  try {
+    var res = await fetch(API_URL + "/health");
+    var h = await readApiJson(res, "Health failed");
+    allowDeleteOutputs = (h.allow_delete !== false);
+    b.className = "status-pill ok";
+    b.textContent = (h.freecad_cmd_found ? "Headless FreeCAD Ready" : "FreeCAD GUI Mode") + " · " + (h.gemini_configured ? "Gemini Connected" : "No API Key");
+    if (h.default_model) {
+      var sel = document.getElementById("aiModelSelect");
+      if (Array.from(sel.options).some(function(o) { return o.value === h.default_model; })) sel.value = h.default_model;
+    }
+    refreshOutputs();
+  } catch (err) {
+    b.className = "status-pill warn";
+    b.textContent = "Backend Offline (run: py -m uvicorn main:app --reload)";
+  }
+}
+
+updateShapeUI();
+checkBackend();
+</script>
+
+<script type="module">
+const viewer = document.getElementById("viewer");
+try {
+  const THREE = await import("three");
+  const { STLLoader } = await import("three/addons/loaders/STLLoader.js");
+  const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+
+  viewer.innerHTML = "";
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(42, viewer.clientWidth / viewer.clientHeight, 0.1, 100000);
+  camera.position.set(160, -160, 130);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(viewer.clientWidth, viewer.clientHeight);
+  viewer.appendChild(renderer.domElement);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+
+  scene.add(new THREE.AmbientLight(0xffffff, 1.25));
+  const keyLight = new THREE.DirectionalLight(0xffffff, 2.2); keyLight.position.set(180, -160, 240); scene.add(keyLight);
+  const fillLight = new THREE.DirectionalLight(0x93c5fd, 1.0); fillLight.position.set(-180, 140, 80); scene.add(fillLight);
+  const rimLight = new THREE.DirectionalLight(0xffffff, 0.7); rimLight.position.set(0, 180, -160); scene.add(rimLight);
+
+  let gridHelper = new THREE.GridHelper(300, 30, 0x334155, 0x1e293b);
+  gridHelper.rotation.x = Math.PI / 2;
+  scene.add(gridHelper);
+
+  const axesHelper = new THREE.AxesHelper(60);
+  scene.add(axesHelper);
+
+  let helpersVisible = true;
+  let currentMesh = null;
+  let currentEdges = null;
+  let currentSize = null;
+
+  const MATERIALS = {
+    cadblue: { color: 0x3b82f6, metalness: 0.25, roughness: 0.38 },
+    aluminum: { color: 0xcbd5e1, metalness: 0.75, roughness: 0.28 },
+    steel: { color: 0x475569, metalness: 0.8, roughness: 0.35 },
+    copper: { color: 0xd97706, metalness: 0.72, roughness: 0.3 },
+    resin: { color: 0xf1f5f9, metalness: 0.05, roughness: 0.55 },
+  };
+
+  window.addEventListener("resize", function() {
+    if (!viewer.clientWidth || !viewer.clientHeight) return;
+    camera.aspect = viewer.clientWidth / viewer.clientHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(viewer.clientWidth, viewer.clientHeight);
+  });
+
+  (function animate() {
+    requestAnimationFrame(animate);
+    controls.update();
+    renderer.render(scene, camera);
+  })();
+
+  window.viewerToggleHelpers = function() {
+    helpersVisible = !helpersVisible;
+    gridHelper.visible = helpersVisible;
+    axesHelper.visible = helpersVisible;
+  };
+
+  window.viewerUpdateStyle = function() {
+    if (!currentMesh) return;
+    const shade = document.getElementById("shadeMode").value;
+    const matKey = document.getElementById("matFinish").value;
+    const spec = MATERIALS[matKey] || MATERIALS.cadblue;
+    currentMesh.material.color.setHex(spec.color);
+    currentMesh.material.metalness = spec.metalness;
+    currentMesh.material.roughness = spec.roughness;
+    currentMesh.material.wireframe = (shade === "wireframe");
+    currentMesh.material.transparent = (shade === "xray");
+    currentMesh.material.opacity = (shade === "xray") ? 0.42 : 1.0;
+    currentMesh.material.needsUpdate = true;
+    if (currentEdges) currentEdges.visible = (shade === "edges" || shade === "xray");
+  };
+
+  window.viewerFit = function(view) {
+    if (!currentMesh || !currentSize) return;
+    const maxDim = Math.max(currentSize.x, currentSize.y, currentSize.z, 1);
+    const vFov = THREE.MathUtils.degToRad(camera.fov);
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+    const dist = ((maxDim / 2) / Math.sin(Math.min(vFov, hFov) / 2)) * 1.45;
+    const dirs = {
+      iso: new THREE.Vector3(1, -1, 0.78),
+      front: new THREE.Vector3(0, -1, 0),
+      back: new THREE.Vector3(0, 1, 0),
+      top: new THREE.Vector3(0, 0, 1),
+      side: new THREE.Vector3(1, 0, 0)
+    };
+    camera.position.copy((dirs[view || "iso"] || dirs.iso).clone().normalize().multiplyScalar(dist));
+    camera.up.set(0, 0, 1);
+    if (view === "top") camera.up.set(0, 1, 0);
+    camera.near = Math.max(dist / 1000, 0.01);
+    camera.far = Math.max(dist + maxDim * 20, 1000);
+    camera.updateProjectionMatrix();
+    controls.target.set(0, 0, 0);
+    controls.update();
+  };
+
+  window.viewerLoadSTL = async function(url) {
+    const geometry = await new STLLoader().loadAsync(url + "?t=" + Date.now());
+    geometry.computeVertexNormals();
+    geometry.computeBoundingBox();
+
+    if (currentMesh) {
+      scene.remove(currentMesh);
+      currentMesh.geometry.dispose();
+      currentMesh.material.dispose();
+    }
+    if (currentEdges) {
+      scene.remove(currentEdges);
+      currentEdges.geometry.dispose();
+      currentEdges.material.dispose();
+      currentEdges = null;
+    }
+
+    const mat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, metalness: 0.25, roughness: 0.38 });
+    const mesh = new THREE.Mesh(geometry, mat);
+    const center = new THREE.Vector3();
+    geometry.boundingBox.getCenter(center);
+    mesh.position.sub(center);
+
+    const edgesGeom = new THREE.EdgesGeometry(geometry, 24);
+    const edges = new THREE.LineSegments(edgesGeom, new THREE.LineBasicMaterial({ color: 0x0f172a, opacity: 0.55, transparent: true }));
+    edges.position.copy(mesh.position);
+
+    currentMesh = mesh;
+    currentEdges = edges;
+    scene.add(mesh);
+    scene.add(edges);
+
+    const size = new THREE.Vector3();
+    geometry.boundingBox.getSize(size);
+    currentSize = size.clone();
+
+    scene.remove(gridHelper);
+    gridHelper.geometry.dispose();
+    gridHelper = new THREE.GridHelper(Math.max(size.x, size.y, 100) * 2.6, 30, 0x334155, 0x1e293b);
+    gridHelper.rotation.x = Math.PI / 2;
+    gridHelper.position.z = -size.z / 2 - Math.max(size.z * 0.02, 0.3);
+    gridHelper.visible = helpersVisible;
+    scene.add(gridHelper);
+
+    window.viewerUpdateStyle();
+    window.viewerFit("iso");
+  };
+} catch (err) {
+  viewer.innerHTML = '<div style="padding:20px;color:#fcd34d">3D viewport fallback (' + err.message + '). File generation &amp; downloads still work.</div>';
+}
+</script>
+</body>
+</html>
