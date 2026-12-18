@@ -258,16 +258,15 @@ details.feat[open] summary { margin-bottom: 8px; padding-bottom: 6px; border-bot
       <textarea id="aiPrompt" rows="3" placeholder="Describe any 3D part or enclosure in plain English...&#10;Examples:&#10;• Design a 24-tooth spur gear, module 2, 10mm thick, 8mm center bore with keyway&#10;• Create a Raspberry Pi 4 enclosure with ventilation slots, USB/HDMI cutouts, and M2.5 standoffs&#10;• Make a heavy-duty NEMA 17 stepper motor L-bracket with two gusset ribs"></textarea>
 
       <div class="dropzone" id="imageDropZone" onclick="document.getElementById('imageInput').click()">
-        <span>📎 Optional: Click or drop an Image (PNG, JPG, WebP) OR Document (PDF, DOCX, TXT, CSV, JSON)</span>
-        <span class="note" id="imageFileLabel">None</span>
+        <span>📎 Optional: Click or drop <strong>multiple Images &amp; Documents</strong> (PNG, JPG, WebP, PDF, DOCX, TXT, CSV, JSON)</span>
+        <span class="note" id="imageFileLabel">0 files</span>
       </div>
-      <input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml" class="hidden">
-      <div id="imagePreviewWrap" class="img-thumb-wrap hidden">
-        <img id="imagePreviewImg" alt="Reference preview">
-        <div id="docPreviewBadge" class="hidden" style="padding:8px 12px; border-radius:8px; background:#1e293b; border:1px solid #3b82f6; font-size:20px;">📄</div>
-        <div>
-          <div id="imageInfoText" class="note"></div>
-          <button type="button" class="btn-secondary btn-sm" onclick="clearImage()">Remove Attachment</button>
+      <input type="file" id="imageInput" multiple accept="image/png,image/jpeg,image/webp,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml" class="hidden">
+      <div id="imagePreviewWrap" class="hidden" style="margin-top:8px;">
+        <div id="attachmentsList" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button type="button" class="btn-secondary btn-sm" onclick="document.getElementById('imageInput').click()">+ Add More Files</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="clearImage()">Clear All Attachments</button>
         </div>
       </div>
 
@@ -654,43 +653,98 @@ function getNum(id) { var v = Number(document.getElementById(id).value); if (!Nu
 function getPos(id) { var v = getNum(id); if (v <= 0) throw new Error(id + " must be > 0"); return v; }
 function getOptNum(id) { var el = document.getElementById(id); if (!el || el.value.trim() === "") return null; var v = Number(el.value); if (!Number.isFinite(v)) throw new Error("Invalid number in " + id); return v; }
 
-// Image attachment handlers
+// Multi-file (Images + Documents) attachment handlers
+var attachedFiles = [];
 var dropZone = document.getElementById("imageDropZone");
 dropZone.addEventListener("dragover", function(e) { e.preventDefault(); dropZone.style.background = "rgba(59,130,246,0.2)"; });
 dropZone.addEventListener("dragleave", function() { dropZone.style.background = "rgba(59,130,246,0.06)"; });
 dropZone.addEventListener("drop", function(e) {
   e.preventDefault(); dropZone.style.background = "rgba(59,130,246,0.06)";
-  if (e.dataTransfer.files.length) {
-    document.getElementById("imageInput").files = e.dataTransfer.files;
-    document.getElementById("imageInput").dispatchEvent(new Event("change"));
+  if (e.dataTransfer.files && e.dataTransfer.files.length) {
+    addAttachments(e.dataTransfer.files);
   }
 });
 document.getElementById("imageInput").addEventListener("change", function() {
-  var f = this.files[0];
-  var wrap = document.getElementById("imagePreviewWrap");
-  var img = document.getElementById("imagePreviewImg");
-  var docBadge = document.getElementById("docPreviewBadge");
-  if (!f) { clearImage(); return; }
-  if (f.size > 20971520) { showBanner("File too large (max 20 MB).", "error"); this.value = ""; return; }
-  var isImg = (f.type && f.type.indexOf("image/") === 0) || /\.(png|jpe?g|webp)$/i.test(f.name);
-  if (isImg) {
-    var r = new FileReader();
-    r.onload = function(e) { img.src = e.target.result; img.classList.remove("hidden"); docBadge.classList.add("hidden"); wrap.classList.remove("hidden"); };
-    r.readAsDataURL(f);
-  } else {
-    img.src = "";
-    img.classList.add("hidden");
-    docBadge.classList.remove("hidden");
-    wrap.classList.remove("hidden");
+  if (this.files && this.files.length) {
+    addAttachments(this.files);
   }
-  document.getElementById("imageFileLabel").textContent = f.name;
-  document.getElementById("imageInfoText").textContent = f.name + " (" + Math.max(1, Math.round(f.size / 1024)) + " KB)";
+  this.value = "";
 });
+
+function addAttachments(fileList) {
+  for (var i = 0; i < fileList.length; i++) {
+    var f = fileList[i];
+    if (attachedFiles.length >= 10) {
+      showBanner("Maximum 10 attachments allowed per request.", "error");
+      break;
+    }
+    if (f.size > 20971520) {
+      showBanner(f.name + " is too large (max 20 MB per file).", "error");
+      continue;
+    }
+    var dup = attachedFiles.some(function(x) {
+      return x.name === f.name && x.size === f.size && x.lastModified === f.lastModified;
+    });
+    if (!dup) attachedFiles.push(f);
+  }
+  renderAttachments();
+}
+
+function removeAttachment(idx) {
+  attachedFiles.splice(idx, 1);
+  renderAttachments();
+}
+
+function renderAttachments() {
+  var wrap = document.getElementById("imagePreviewWrap");
+  var listEl = document.getElementById("attachmentsList");
+  var labelEl = document.getElementById("imageFileLabel");
+  listEl.innerHTML = "";
+  if (!attachedFiles.length) {
+    wrap.classList.add("hidden");
+    labelEl.textContent = "0 files";
+    return;
+  }
+  wrap.classList.remove("hidden");
+  labelEl.textContent = attachedFiles.length + (attachedFiles.length === 1 ? " file" : " files");
+  attachedFiles.forEach(function(f, idx) {
+    var card = document.createElement("div");
+    card.style.cssText = "display:flex; align-items:center; gap:8px; padding:6px 10px; border-radius:8px; background:#172033; border:1px solid #26334a; max-width:100%;";
+    var isImg = (f.type && f.type.indexOf("image/") === 0) || /\.(png|jpe?g|webp)$/i.test(f.name);
+    if (isImg) {
+      var img = document.createElement("img");
+      img.style.cssText = "height:38px; width:38px; object-fit:cover; border-radius:5px; border:1px solid #3b82f6;";
+      var r = new FileReader();
+      r.onload = function(ev) { img.src = ev.target.result; };
+      r.readAsDataURL(f);
+      card.appendChild(img);
+    } else {
+      var ico = document.createElement("div");
+      ico.style.cssText = "height:38px; width:38px; display:flex; align-items:center; justify-content:center; border-radius:5px; background:#1e293b; border:1px solid #3b82f6; font-size:18px;";
+      ico.textContent = "📄";
+      card.appendChild(ico);
+    }
+    var info = document.createElement("div");
+    info.style.cssText = "font-size:12px; color:#e2e8f0; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;";
+    info.title = f.name;
+    info.textContent = f.name + " (" + Math.max(1, Math.round(f.size / 1024)) + " KB)";
+    card.appendChild(info);
+
+    var rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.title = "Remove";
+    rm.style.cssText = "padding:2px 7px; font-size:13px; background:#dc3545; border-radius:5px; margin-left:4px;";
+    rm.onclick = function() { removeAttachment(idx); };
+    card.appendChild(rm);
+    listEl.appendChild(card);
+  });
+}
+
 function clearImage() {
+  attachedFiles = [];
   document.getElementById("imageInput").value = "";
-  document.getElementById("imagePreviewImg").src = "";
-  document.getElementById("imagePreviewWrap").classList.add("hidden");
-  document.getElementById("imageFileLabel").textContent = "None";
+  renderAttachments();
 }
 
 function useSamplePrompt(text) {
@@ -1104,10 +1158,8 @@ function updateTelemetry(m) {
 // ---------- PRIMARY 1-CLICK PROMPT -> 3D PIPELINE ----------
 async function promptToCAD(autoGenerate) {
   var prompt = document.getElementById("aiPrompt").value.trim();
-  var fileInput = document.getElementById("imageInput");
-  var imgFile = fileInput.files[0];
-  if (!imgFile && prompt.length < 3) {
-    showBanner("Enter a 3D CAD prompt or attach an image/document.", "error");
+  if (!attachedFiles.length && prompt.length < 3) {
+    showBanner("Enter a 3D CAD prompt or attach images/documents.", "error");
     return;
   }
   var model = document.getElementById("aiModelSelect").value;
@@ -1125,15 +1177,17 @@ async function promptToCAD(autoGenerate) {
     statusEl.textContent = (autoGenerate ? "AI designing & FreeCAD building... (" : "AI interpreting... (") + sec + "s)";
   }, 1000);
 
-  var attachLabel = imgFile ? ("[File: " + imgFile.name + "] ") : "";
+  var attachLabel = attachedFiles.length
+    ? ("[Files: " + attachedFiles.map(function(f) { return f.name; }).join(", ") + "] ")
+    : "";
   addChatMsg("You: " + attachLabel + prompt + (iterative ? " (editing current model)" : ""), "user");
   showBanner(autoGenerate ? "Generating 3D design with Gemini + Headless FreeCAD..." : "Interpreting design with Gemini...", "info");
 
   try {
     var data;
-    if (imgFile) {
+    if (attachedFiles.length) {
       var fd = new FormData();
-      fd.append("file", imgFile);
+      attachedFiles.forEach(function(f) { fd.append("files", f); });
       fd.append("prompt", prompt);
       fd.append("model", model);
       fd.append("force_mode", forceMode);

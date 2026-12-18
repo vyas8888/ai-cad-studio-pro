@@ -841,10 +841,8 @@ def build_prompt_contents(
     prompt: str,
     current_design: Optional[dict],
     force_mode: str,
-    image_bytes: Optional[bytes] = None,
-    mime_type: Optional[str] = None,
-    doc_text: Optional[str] = None,
-    attachment_name: Optional[str] = None,
+    binary_parts: Optional[list[tuple[str, bytes, str]]] = None,
+    doc_sections: Optional[list[tuple[str, str]]] = None,
 ):
     mode_hint = ""
     if force_mode == "parametric":
@@ -861,18 +859,21 @@ def build_prompt_contents(
         )
 
     doc_ctx = ""
-    if doc_text:
-        doc_ctx = (
-            f"\nATTACHED ENGINEERING DOCUMENT ({attachment_name or 'document'}):\n"
-            f"--- BEGIN DOCUMENT ---\n{doc_text}\n--- END DOCUMENT ---\n"
-        )
+    if doc_sections:
+        blocks = []
+        for idx, (fname, dtext) in enumerate(doc_sections, start=1):
+            blocks.append(
+                f"\nATTACHED ENGINEERING DOCUMENT {idx} ({fname}):\n"
+                f"--- BEGIN DOCUMENT {idx} ---\n{dtext}\n--- END DOCUMENT {idx} ---\n"
+            )
+        doc_ctx = "".join(blocks)
 
     text_prompt = f"{HYBRID_CAD_INSTRUCTION}{mode_hint}{edit_ctx}{doc_ctx}\nUSER REQUEST:\n{prompt}"
-    if image_bytes:
-        return [
-            genai_types.Part.from_text(text=text_prompt),
-            genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/png"),
-        ]
+    if binary_parts:
+        parts = [genai_types.Part.from_text(text=text_prompt)]
+        for _, fbytes, fmime in binary_parts:
+            parts.append(genai_types.Part.from_bytes(data=fbytes, mime_type=fmime or "image/png"))
+        return parts
     return text_prompt
 
 
@@ -1067,20 +1068,39 @@ def prompt_to_cad(request: DesignPrompt):
     return run_ai_cad_with_repair(contents, model_name, auto_generate=True)
 
 
-async def _handle_file_cad(
-    file: UploadFile,
+async def _handle_files_cad(
+    uploaded_files: list[UploadFile],
     prompt: str,
     model: Optional[str],
     force_mode: str,
     current_design_json: Optional[str],
     auto_generate: bool,
 ):
-    file_bytes = await file.read()
-    safe_name, attach_bytes, attach_mime, doc_text = extract_uploaded_attachment(
-        file.filename or "attachment",
-        file.content_type or "",
-        file_bytes,
-    )
+    if not uploaded_files:
+        raise HTTPException(400, "Please upload at least one image or document.")
+    if len(uploaded_files) > 10:
+        raise HTTPException(400, "Maximum 10 attachments allowed per request.")
+
+    binary_parts: list[tuple[str, bytes, str]] = []
+    doc_sections: list[tuple[str, str]] = []
+    total_bytes = 0
+    names_list = []
+
+    for uf in uploaded_files:
+        fbytes = await uf.read()
+        total_bytes += len(fbytes)
+        if total_bytes > 50_000_000:
+            raise HTTPException(400, "Total combined attachment size exceeds 50 MB.")
+        safe_name, attach_bytes, attach_mime, doc_text = extract_uploaded_attachment(
+            uf.filename or "attachment",
+            uf.content_type or "",
+            fbytes,
+        )
+        names_list.append(safe_name)
+        if attach_bytes is not None and attach_mime:
+            binary_parts.append((safe_name, attach_bytes, attach_mime))
+        if doc_text:
+            doc_sections.append((safe_name, doc_text))
 
     current_design = None
     if current_design_json and current_design_json.strip():
@@ -1089,20 +1109,17 @@ async def _handle_file_cad(
         except json.JSONDecodeError:
             current_design = None
 
+    joined_names = ", ".join(names_list)
     default_msg = (
-        f"Analyze the attached engineering document ({safe_name}) and generate an accurate 3D CAD model with all specified dimensions in mm."
-        if (doc_text or attach_mime == "application/pdf")
-        else "Analyze this reference image and generate an accurate 3D CAD model with realistic dimensions in mm."
+        f"Analyze all attached files ({joined_names}) together and generate one accurate, unified 3D CAD model with dimensions in mm."
     )
     user_text = prompt.strip() or default_msg
     contents = build_prompt_contents(
         user_text,
         current_design,
         force_mode,
-        image_bytes=attach_bytes,
-        mime_type=attach_mime,
-        doc_text=doc_text,
-        attachment_name=safe_name,
+        binary_parts=binary_parts,
+        doc_sections=doc_sections,
     )
     return run_ai_cad_with_repair(contents, resolve_model(model), auto_generate=auto_generate)
 
@@ -1110,13 +1127,17 @@ async def _handle_file_cad(
 @app.post("/prompt-file-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
 @app.post("/prompt-image-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
 async def prompt_image_to_cad(
-    file: UploadFile = File(...),
+    files: list[UploadFile] = File(default=[]),
+    file: Optional[UploadFile] = File(default=None),
     prompt: str = Form(default=""),
     model: Optional[str] = Form(default=None),
     force_mode: str = Form(default="auto"),
     current_design_json: Optional[str] = Form(default=None),
 ):
-    return await _handle_file_cad(file, prompt, model, force_mode, current_design_json, auto_generate=True)
+    combined = list(files or [])
+    if file is not None:
+        combined.append(file)
+    return await _handle_files_cad(combined, prompt, model, force_mode, current_design_json, auto_generate=True)
 
 
 @app.post("/interpret-design", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
@@ -1133,11 +1154,15 @@ def interpret_design(request: DesignPrompt):
 @app.post("/interpret-file", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
 @app.post("/interpret-image", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
 async def interpret_image(
-    file: UploadFile = File(...),
+    files: list[UploadFile] = File(default=[]),
+    file: Optional[UploadFile] = File(default=None),
     prompt: str = Form(default=""),
     model: Optional[str] = Form(default=None),
 ):
-    return await _handle_file_cad(file, prompt, model, "auto", None, auto_generate=False)
+    combined = list(files or [])
+    if file is not None:
+        combined.append(file)
+    return await _handle_files_cad(combined, prompt, model, "auto", None, auto_generate=False)
 
 
 @app.post("/generate-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
