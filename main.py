@@ -655,44 +655,99 @@ def validate_and_dump_design(raw_design: dict, status_code: int = 422) -> dict:
     return data
 
 
+def _parse_gemini_json(raw_text: str) -> dict:
+    """Parse JSON from Gemini output, recovering from fences, surrounding prose, or unescaped control chars."""
+    if not raw_text or not raw_text.strip():
+        raise ValueError("Empty response text")
+
+    candidates = []
+    text = raw_text.strip()
+    candidates.append(text)
+
+    # Strip ```json ... ``` or ``` ... ``` fences
+    fenced = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+    if fenced and fenced not in candidates:
+        candidates.append(fenced)
+
+    # Extract fenced block if prose preceded it
+    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, flags=re.IGNORECASE)
+    if m and m.group(1).strip() not in candidates:
+        candidates.append(m.group(1).strip())
+
+    # Extract outermost {...} object span
+    start_idx = fenced.find("{")
+    end_idx = fenced.rfind("}")
+    if start_idx != -1 and end_idx > start_idx:
+        span = fenced[start_idx : end_idx + 1]
+        if span not in candidates:
+            candidates.append(span)
+
+    last_err = None
+    for cand in candidates:
+        for strict_mode in (True, False):
+            try:
+                parsed = json.loads(cand, strict=strict_mode)
+                if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+                    parsed = parsed[0]
+                if isinstance(parsed, dict):
+                    return parsed
+                last_err = ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+            except json.JSONDecodeError as exc:
+                last_err = exc
+
+    raise ValueError(f"Invalid JSON: {last_err}")
+
+
 def call_gemini_cad(contents, model_name: str) -> dict:
     if gemini_client is None:
         raise HTTPException(503, "Gemini API key is missing.")
     candidate_models = [model_name] + [m for m in FALLBACK_MODELS if m != model_name]
-    response = None
     last_err = None
-    for candidate in candidate_models:
-        try:
-            response = gemini_client.models.generate_content(
-                model=candidate,
-                contents=contents,
-                config={"response_mime_type": "application/json"},
-            )
-            if response and response.text:
-                break
-        except Exception as gemini_error:
-            last_err = str(gemini_error)
-            is_fallbackable = any(
-                code in last_err.upper()
-                for code in ("503", "504", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "TIMEOUT", "TIMED OUT", "DEADLINE")
-            )
-            if is_fallbackable:
-                continue
-            raise HTTPException(502, "Gemini call failed: " + last_err)
-    else:
-        raise HTTPException(503, "All Gemini models are currently busy or unavailable: " + (last_err or "unknown error"))
+    saw_unavailable = False
+    saw_invalid_json = False
 
-    if not response or not response.text:
-        raise HTTPException(502, "Gemini returned an empty response.")
-    try:
-        return json.loads(response.text)
-    except json.JSONDecodeError:
-        # Strip accidental markdown fences if present
-        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.text.strip(), flags=re.IGNORECASE)
-        try:
-            return json.loads(cleaned)
-        except json.JSONDecodeError:
-            raise HTTPException(502, "Gemini returned invalid JSON.")
+    for candidate in candidate_models:
+        # Allow one retry on the primary model if it outputs malformed/truncated JSON
+        max_json_attempts = 2 if candidate == model_name else 1
+        for attempt in range(max_json_attempts):
+            try:
+                response = gemini_client.models.generate_content(
+                    model=candidate,
+                    contents=contents,
+                    config={
+                        "response_mime_type": "application/json",
+                        "max_output_tokens": 8192,
+                    },
+                )
+            except Exception as gemini_error:
+                last_err = str(gemini_error)
+                is_fallbackable = any(
+                    code in last_err.upper()
+                    for code in ("503", "504", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "TIMEOUT", "TIMED OUT", "DEADLINE")
+                )
+                if is_fallbackable:
+                    saw_unavailable = True
+                    break
+                raise HTTPException(502, "Gemini call failed: " + last_err)
+
+            raw_text = getattr(response, "text", None) if response else None
+            if not raw_text or not raw_text.strip():
+                last_err = f"{candidate}: empty response"
+                saw_invalid_json = True
+                continue
+
+            try:
+                return _parse_gemini_json(raw_text)
+            except ValueError as parse_err:
+                last_err = f"{candidate}: {parse_err}"
+                saw_invalid_json = True
+                continue
+
+    if saw_invalid_json and not saw_unavailable:
+        raise HTTPException(502, "Gemini returned invalid JSON after retries. Please try again or add a short note in the prompt box.")
+    if saw_unavailable and not saw_invalid_json:
+        raise HTTPException(503, "All Gemini models are currently busy or unavailable: " + (last_err or "unknown error"))
+    raise HTTPException(502, "Gemini could not produce valid CAD JSON: " + (last_err or "unknown error"))
 
 
 # ---------- FREECAD RUNNER ----------
@@ -1332,7 +1387,10 @@ async def _handle_files_cad(
 
     joined_names = ", ".join(names_list)
     default_msg = (
-        f"Analyze all attached files ({joined_names}) together and generate one accurate, unified 3D CAD model with dimensions in mm."
+        f"Analyze all attached files ({joined_names}) together and generate an accurate 3D CAD model in mm. "
+        "Estimate realistic engineering dimensions if exact numbers are not given in the image. "
+        "If the image shows an exploded diagram or multiple separate components (e.g. numbered 01, 02, 03...), "
+        "generate a Multi-Part Kit (layout_for_print=true, parts=[...]) so each component can be 3D-printed separately on Z=0 and assembled."
     )
     user_text = prompt.strip() or default_msg
     contents = build_prompt_contents(
