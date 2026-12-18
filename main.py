@@ -9,6 +9,7 @@ import secrets
 import shutil
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict, deque
 from datetime import datetime
@@ -780,7 +781,71 @@ def _run_freecad_once(cad_data: dict) -> dict:
         }
 
 
-def build_prompt_contents(prompt: str, current_design: Optional[dict], force_mode: str, image_bytes: Optional[bytes] = None, mime_type: Optional[str] = None):
+SUPPORTED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+SUPPORTED_TEXT_EXTS = {".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".svg"}
+
+
+def _extract_docx_text(file_bytes: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise HTTPException(400, "Invalid .docx document (missing word/document.xml).")
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    paragraphs = []
+    for para in root.iter():
+        if para.tag.endswith("}p"):
+            runs = [node.text for node in para.iter() if node.tag.endswith("}t") and node.text]
+            if runs:
+                paragraphs.append("".join(runs))
+    text = "\n".join(paragraphs).strip()
+    if not text:
+        raise HTTPException(400, "The uploaded .docx file appears to contain no readable text.")
+    return text[:60000]
+
+
+def extract_uploaded_attachment(filename: str, content_type: str, file_bytes: bytes):
+    if not file_bytes:
+        raise HTTPException(400, "Uploaded file is empty.")
+    if len(file_bytes) > 20_000_000:
+        raise HTTPException(400, "File too large. Maximum 20 MB.")
+
+    safe_name = os.path.basename(filename or "attachment")
+    ext = os.path.splitext(safe_name)[1].lower()
+    ctype = (content_type or "").split(";")[0].strip().lower()
+
+    if ext in SUPPORTED_IMAGE_EXTS or ctype.startswith("image/"):
+        mime = ctype if ctype.startswith("image/") else f"image/{ext.lstrip('.') or 'png'}"
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        return safe_name, file_bytes, mime, None
+
+    if ext == ".pdf" or ctype == "application/pdf":
+        return safe_name, file_bytes, "application/pdf", None
+
+    if ext == ".docx" or ctype == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
+        return safe_name, None, None, _extract_docx_text(file_bytes)
+
+    if ext in SUPPORTED_TEXT_EXTS or ctype.startswith("text/") or ctype in ("application/json",):
+        text = file_bytes.decode("utf-8", errors="replace").strip()
+        if not text:
+            raise HTTPException(400, "Uploaded text document is empty.")
+        return safe_name, None, None, text[:60000]
+
+    raise HTTPException(
+        400,
+        "Unsupported file type. Upload an image (PNG, JPG, WebP) or document (PDF, DOCX, TXT, MD, CSV, JSON).",
+    )
+
+
+def build_prompt_contents(
+    prompt: str,
+    current_design: Optional[dict],
+    force_mode: str,
+    image_bytes: Optional[bytes] = None,
+    mime_type: Optional[str] = None,
+    doc_text: Optional[str] = None,
+    attachment_name: Optional[str] = None,
+):
     mode_hint = ""
     if force_mode == "parametric":
         mode_hint = "\nMODE REQUIREMENT: You MUST return mode='parametric' JSON.\n"
@@ -795,7 +860,14 @@ def build_prompt_contents(prompt: str, current_design: Optional[dict], force_mod
             + "\n"
         )
 
-    text_prompt = f"{HYBRID_CAD_INSTRUCTION}{mode_hint}{edit_ctx}\nUSER REQUEST:\n{prompt}"
+    doc_ctx = ""
+    if doc_text:
+        doc_ctx = (
+            f"\nATTACHED ENGINEERING DOCUMENT ({attachment_name or 'document'}):\n"
+            f"--- BEGIN DOCUMENT ---\n{doc_text}\n--- END DOCUMENT ---\n"
+        )
+
+    text_prompt = f"{HYBRID_CAD_INSTRUCTION}{mode_hint}{edit_ctx}{doc_ctx}\nUSER REQUEST:\n{prompt}"
     if image_bytes:
         return [
             genai_types.Part.from_text(text=text_prompt),
@@ -909,21 +981,51 @@ def health():
     }
 
 
+def _find_icon_path(filename: str) -> Optional[str]:
+    sub = os.path.join(BASE_DIR, "frontend", filename)
+    flat = os.path.join(BASE_DIR, filename)
+    if os.path.isfile(sub):
+        return sub
+    if os.path.isfile(flat):
+        return flat
+    return None
+
+
 @app.get("/manifest.webmanifest")
 def pwa_manifest():
+    icons = []
+    if _find_icon_path("app_icon_192.png"):
+        icons.append({"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"})
+    if _find_icon_path("app_icon_512.png"):
+        icons.append({"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"})
+    icons.append({"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"})
     manifest = {
         "name": "PULSE AI CAD Studio Pro",
         "short_name": "PULSE CAD",
-        "description": "PULSE Prompt-to-3D CAD Generator exporting FCStd, STEP, and STL.",
+        "description": "PULSE Prompt, Image & Document-to-3D CAD Generator exporting FCStd, STEP, and STL.",
         "start_url": "/app",
         "display": "standalone",
         "background_color": "#0b1120",
         "theme_color": "#00205b",
-        "icons": [
-            {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
-        ],
+        "icons": icons,
     }
     return JSONResponse(manifest, media_type="application/manifest+json")
+
+
+@app.get("/icon-192.png")
+def pwa_icon_192():
+    path = _find_icon_path("app_icon_192.png")
+    if not path:
+        raise HTTPException(404, "app_icon_192.png not found")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.get("/icon-512.png")
+def pwa_icon_512():
+    path = _find_icon_path("app_icon_512.png")
+    if not path:
+        raise HTTPException(404, "app_icon_512.png not found")
+    return FileResponse(path, media_type="image/png")
 
 
 @app.get("/icon.svg")
@@ -965,22 +1067,20 @@ def prompt_to_cad(request: DesignPrompt):
     return run_ai_cad_with_repair(contents, model_name, auto_generate=True)
 
 
-@app.post("/prompt-image-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
-async def prompt_image_to_cad(
-    file: UploadFile = File(...),
-    prompt: str = Form(default=""),
-    model: Optional[str] = Form(default=None),
-    force_mode: str = Form(default="auto"),
-    current_design_json: Optional[str] = Form(default=None),
+async def _handle_file_cad(
+    file: UploadFile,
+    prompt: str,
+    model: Optional[str],
+    force_mode: str,
+    current_design_json: Optional[str],
+    auto_generate: bool,
 ):
-    mime_type = file.content_type or "image/png"
-    if not mime_type.startswith("image/"):
-        raise HTTPException(400, "Only image files are supported (PNG, JPEG, WebP).")
-    image_bytes = await file.read()
-    if not image_bytes:
-        raise HTTPException(400, "Image file is empty.")
-    if len(image_bytes) > 10_000_000:
-        raise HTTPException(400, "Image too large. Maximum 10 MB.")
+    file_bytes = await file.read()
+    safe_name, attach_bytes, attach_mime, doc_text = extract_uploaded_attachment(
+        file.filename or "attachment",
+        file.content_type or "",
+        file_bytes,
+    )
 
     current_design = None
     if current_design_json and current_design_json.strip():
@@ -989,9 +1089,34 @@ async def prompt_image_to_cad(
         except json.JSONDecodeError:
             current_design = None
 
-    user_text = prompt.strip() or "Analyze this reference image and generate an accurate 3D CAD model with realistic dimensions in mm."
-    contents = build_prompt_contents(user_text, current_design, force_mode, image_bytes=image_bytes, mime_type=mime_type)
-    return run_ai_cad_with_repair(contents, resolve_model(model), auto_generate=True)
+    default_msg = (
+        f"Analyze the attached engineering document ({safe_name}) and generate an accurate 3D CAD model with all specified dimensions in mm."
+        if (doc_text or attach_mime == "application/pdf")
+        else "Analyze this reference image and generate an accurate 3D CAD model with realistic dimensions in mm."
+    )
+    user_text = prompt.strip() or default_msg
+    contents = build_prompt_contents(
+        user_text,
+        current_design,
+        force_mode,
+        image_bytes=attach_bytes,
+        mime_type=attach_mime,
+        doc_text=doc_text,
+        attachment_name=safe_name,
+    )
+    return run_ai_cad_with_repair(contents, resolve_model(model), auto_generate=auto_generate)
+
+
+@app.post("/prompt-file-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
+@app.post("/prompt-image-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
+async def prompt_image_to_cad(
+    file: UploadFile = File(...),
+    prompt: str = Form(default=""),
+    model: Optional[str] = Form(default=None),
+    force_mode: str = Form(default="auto"),
+    current_design_json: Optional[str] = Form(default=None),
+):
+    return await _handle_file_cad(file, prompt, model, force_mode, current_design_json, auto_generate=True)
 
 
 @app.post("/interpret-design", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
@@ -1005,24 +1130,14 @@ def interpret_design(request: DesignPrompt):
     return run_ai_cad_with_repair(contents, model_name, auto_generate=False)
 
 
+@app.post("/interpret-file", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
 @app.post("/interpret-image", dependencies=[Depends(require_auth), Depends(check_rate_limit)])
 async def interpret_image(
     file: UploadFile = File(...),
     prompt: str = Form(default=""),
     model: Optional[str] = Form(default=None),
 ):
-    mime_type = file.content_type or "image/png"
-    if not mime_type.startswith("image/"):
-        raise HTTPException(400, "Only image files are supported (PNG, JPEG, WebP).")
-    image_bytes = await file.read()
-    if not image_bytes:
-        raise HTTPException(400, "Image file is empty.")
-    if len(image_bytes) > 10_000_000:
-        raise HTTPException(400, "Image too large. Maximum 10 MB.")
-
-    user_text = prompt.strip() or "Analyze all visible geometry from this image and generate CAD JSON."
-    contents = build_prompt_contents(user_text, None, "auto", image_bytes=image_bytes, mime_type=mime_type)
-    return run_ai_cad_with_repair(contents, resolve_model(model), auto_generate=False)
+    return await _handle_file_cad(file, prompt, model, "auto", None, auto_generate=False)
 
 
 @app.post("/generate-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])

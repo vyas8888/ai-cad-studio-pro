@@ -3,9 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="theme-color" content="#2563eb">
+<meta name="theme-color" content="#00205b">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/icon-512.png">
 <title>PULSE AI CAD Studio Pro — Prompt to 3D (.FCStd / .STEP / .STL)</title>
 <script type="importmap">
 {
@@ -257,15 +258,16 @@ details.feat[open] summary { margin-bottom: 8px; padding-bottom: 6px; border-bot
       <textarea id="aiPrompt" rows="3" placeholder="Describe any 3D part or enclosure in plain English...&#10;Examples:&#10;• Design a 24-tooth spur gear, module 2, 10mm thick, 8mm center bore with keyway&#10;• Create a Raspberry Pi 4 enclosure with ventilation slots, USB/HDMI cutouts, and M2.5 standoffs&#10;• Make a heavy-duty NEMA 17 stepper motor L-bracket with two gusset ribs"></textarea>
 
       <div class="dropzone" id="imageDropZone" onclick="document.getElementById('imageInput').click()">
-        <span>📎 Optional: Click or drop a reference image / sketch / engineering drawing (PNG, JPG, WebP)</span>
+        <span>📎 Optional: Click or drop an Image (PNG, JPG, WebP) OR Document (PDF, DOCX, TXT, CSV, JSON)</span>
         <span class="note" id="imageFileLabel">None</span>
       </div>
-      <input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp" class="hidden">
+      <input type="file" id="imageInput" accept="image/png,image/jpeg,image/webp,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml" class="hidden">
       <div id="imagePreviewWrap" class="img-thumb-wrap hidden">
         <img id="imagePreviewImg" alt="Reference preview">
+        <div id="docPreviewBadge" class="hidden" style="padding:8px 12px; border-radius:8px; background:#1e293b; border:1px solid #3b82f6; font-size:20px;">📄</div>
         <div>
           <div id="imageInfoText" class="note"></div>
-          <button type="button" class="btn-secondary btn-sm" onclick="clearImage()">Remove Image</button>
+          <button type="button" class="btn-secondary btn-sm" onclick="clearImage()">Remove Attachment</button>
         </div>
       </div>
 
@@ -667,16 +669,26 @@ document.getElementById("imageInput").addEventListener("change", function() {
   var f = this.files[0];
   var wrap = document.getElementById("imagePreviewWrap");
   var img = document.getElementById("imagePreviewImg");
+  var docBadge = document.getElementById("docPreviewBadge");
   if (!f) { clearImage(); return; }
-  if (f.size > 10485760) { showBanner("Image too large (max 10 MB).", "error"); this.value = ""; return; }
-  var r = new FileReader();
-  r.onload = function(e) { img.src = e.target.result; wrap.classList.remove("hidden"); };
-  r.readAsDataURL(f);
+  if (f.size > 20971520) { showBanner("File too large (max 20 MB).", "error"); this.value = ""; return; }
+  var isImg = (f.type && f.type.indexOf("image/") === 0) || /\.(png|jpe?g|webp)$/i.test(f.name);
+  if (isImg) {
+    var r = new FileReader();
+    r.onload = function(e) { img.src = e.target.result; img.classList.remove("hidden"); docBadge.classList.add("hidden"); wrap.classList.remove("hidden"); };
+    r.readAsDataURL(f);
+  } else {
+    img.src = "";
+    img.classList.add("hidden");
+    docBadge.classList.remove("hidden");
+    wrap.classList.remove("hidden");
+  }
   document.getElementById("imageFileLabel").textContent = f.name;
-  document.getElementById("imageInfoText").textContent = f.name + " (" + Math.round(f.size / 1024) + " KB)";
+  document.getElementById("imageInfoText").textContent = f.name + " (" + Math.max(1, Math.round(f.size / 1024)) + " KB)";
 });
 function clearImage() {
   document.getElementById("imageInput").value = "";
+  document.getElementById("imagePreviewImg").src = "";
   document.getElementById("imagePreviewWrap").classList.add("hidden");
   document.getElementById("imageFileLabel").textContent = "None";
 }
@@ -1095,7 +1107,7 @@ async function promptToCAD(autoGenerate) {
   var fileInput = document.getElementById("imageInput");
   var imgFile = fileInput.files[0];
   if (!imgFile && prompt.length < 3) {
-    showBanner("Enter a 3D CAD prompt or attach a reference image.", "error");
+    showBanner("Enter a 3D CAD prompt or attach an image/document.", "error");
     return;
   }
   var model = document.getElementById("aiModelSelect").value;
@@ -1113,7 +1125,8 @@ async function promptToCAD(autoGenerate) {
     statusEl.textContent = (autoGenerate ? "AI designing & FreeCAD building... (" : "AI interpreting... (") + sec + "s)";
   }, 1000);
 
-  addChatMsg("You: " + (prompt || "[Reference Image]") + (iterative ? " (editing current model)" : ""), "user");
+  var attachLabel = imgFile ? ("[File: " + imgFile.name + "] ") : "";
+  addChatMsg("You: " + attachLabel + prompt + (iterative ? " (editing current model)" : ""), "user");
   showBanner(autoGenerate ? "Generating 3D design with Gemini + Headless FreeCAD..." : "Interpreting design with Gemini...", "info");
 
   try {
@@ -1125,9 +1138,9 @@ async function promptToCAD(autoGenerate) {
       fd.append("model", model);
       fd.append("force_mode", forceMode);
       if (iterative) fd.append("current_design_json", JSON.stringify(currentDesign));
-      var ep = autoGenerate ? "/prompt-image-to-cad" : "/interpret-image";
+      var ep = autoGenerate ? "/prompt-file-to-cad" : "/interpret-file";
       var res = await fetch(API_URL + ep, { method: "POST", body: fd });
-      data = await readApiJson(res, "Image CAD generation failed.");
+      data = await readApiJson(res, "File CAD generation failed.");
     } else {
       var ep2 = autoGenerate ? "/prompt-to-cad" : "/interpret-design";
       var res2 = await fetch(API_URL + ep2, {
