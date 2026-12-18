@@ -1219,8 +1219,75 @@ def validate_shape(shape, allow_multi_solid=False):
     return shape
 
 
-def compute_metrics(shape):
+def _clean_part_name(raw_name, idx):
+    cleaned = "".join(c if c.isalnum() or c == "_" else "_" for c in str(raw_name)).strip("_")
+    return cleaned or "Part_{}".format(idx)
+
+
+def layout_parts_for_print(parts_input, gap=12.0):
+    """Normalize dict/list/Compound of parts onto Z=0 print plate with spacing."""
+    named = []
+    if isinstance(parts_input, dict):
+        for idx, (k, v) in enumerate(parts_input.items(), start=1):
+            named.append((_clean_part_name(k, idx), v))
+    elif isinstance(parts_input, (list, tuple)):
+        for idx, v in enumerate(parts_input, start=1):
+            named.append(("Part_{}".format(idx), v))
+    elif hasattr(parts_input, "Solids") and len(parts_input.Solids) > 1:
+        for idx, s in enumerate(parts_input.Solids, start=1):
+            named.append(("Part_{}".format(idx), s))
+    else:
+        return None
+
+    validated_parts = []
+    for idx, (name, shp) in enumerate(named, start=1):
+        if shp is None or not hasattr(shp, "isNull"):
+            raise ValueError("Part '{}' is not a valid FreeCAD Part.Shape.".format(name))
+        shp = shp.removeSplitter()
+        if shp.isNull() or not shp.isValid() or shp.Volume <= 0:
+            raise ValueError("Part '{}' has empty, invalid, or zero-volume geometry.".format(name))
+        validated_parts.append((name, shp))
+
+    if not validated_parts:
+        raise ValueError("Multi-part kit returned 0 valid parts.")
+
+    cur_x = 0.0
+    cur_y = 0.0
+    row_max_y = 0.0
+    max_row_width = 240.0
+    placed = []
+    for name, shp in validated_parts:
+        bb = shp.BoundBox
+        if cur_x > 0.0 and (cur_x + bb.XLength) > max_row_width:
+            cur_x = 0.0
+            cur_y += row_max_y + gap
+            row_max_y = 0.0
+        dx = cur_x - bb.XMin
+        dy = cur_y - bb.YMin
+        dz = -bb.ZMin
+        moved = shp.copy()
+        moved.translate(App.Vector(dx, dy, dz))
+        placed.append((name, moved))
+        cur_x += bb.XLength + gap
+        row_max_y = max(row_max_y, bb.YLength)
+
+    compound = Part.makeCompound([p[1] for p in placed])
+    return compound, placed
+
+
+def compute_metrics(shape, named_parts=None):
     bb = shape.BoundBox
+    parts_info = []
+    if named_parts:
+        for pname, pshp in named_parts:
+            pbb = pshp.BoundBox
+            parts_info.append({
+                "name": pname,
+                "volume_mm3": round(float(pshp.Volume), 2),
+                "x_size": round(float(pbb.XLength), 2),
+                "y_size": round(float(pbb.YLength), 2),
+                "z_size": round(float(pbb.ZLength), 2),
+            })
     return {
         "volume_mm3": round(float(shape.Volume), 3),
         "surface_area_mm2": round(float(shape.Area), 3),
@@ -1235,13 +1302,15 @@ def compute_metrics(shape):
             "zmax": round(float(bb.ZMax), 3),
             "z_size": round(float(bb.ZLength), 3),
         },
+        "parts_count": len(named_parts) if named_parts else len(shape.Solids),
+        "parts": parts_info,
         "solids_count": len(shape.Solids),
         "faces_count": len(shape.Faces),
         "edges_count": len(shape.Edges),
     }
 
 
-def save_and_export(shape, design_name):
+def save_and_export(shape, design_name, named_parts=None):
     os.makedirs(OUTPUT_FOLDER, exist_ok=True)
     safe_name = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in design_name) or "Generated_CAD"
     fcstd_path = os.path.join(OUTPUT_FOLDER, safe_name + ".FCStd")
@@ -1249,15 +1318,24 @@ def save_and_export(shape, design_name):
     stl_path = os.path.join(OUTPUT_FOLDER, safe_name + ".stl")
 
     doc = App.newDocument("Dynamic_CAD")
-    obj = doc.addObject("Part::Feature", "GeneratedModel")
-    obj.Label = safe_name
-    obj.Shape = shape
+    objs = []
+    if named_parts and len(named_parts) > 1:
+        for idx, (pname, pshp) in enumerate(named_parts, start=1):
+            feat_name = "Part_{}_{}".format(idx, pname)[:48]
+            obj = doc.addObject("Part::Feature", feat_name)
+            obj.Label = pname
+            obj.Shape = pshp
+            objs.append(obj)
+    else:
+        obj = doc.addObject("Part::Feature", "GeneratedModel")
+        obj.Label = safe_name
+        obj.Shape = shape
+        objs.append(obj)
     doc.recompute()
 
     doc.saveAs(fcstd_path)
-    Part.export([obj], step_path)
+    Part.export(objs, step_path)
 
-    # High-resolution tessellation for STL when MeshPart is available
     exported_stl = False
     try:
         import MeshPart
@@ -1267,7 +1345,7 @@ def save_and_export(shape, design_name):
     except Exception:
         exported_stl = False
     if not exported_stl:
-        Mesh.export([obj], stl_path)
+        Mesh.export(objs, stl_path)
 
     for path in (fcstd_path, step_path, stl_path):
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
@@ -1279,7 +1357,7 @@ def save_and_export(shape, design_name):
         if gui_doc and gui_doc.activeView():
             gui_doc.activeView().viewAxonometric()
             gui_doc.activeView().fitAll()
-    return obj
+    return objs[0]
 
 
 def build_parametric_shape(data):
@@ -1398,17 +1476,43 @@ def build_script_shape(data):
         "Rotation": App.Rotation,
         "Placement": App.Placement,
         "math": math,
+        "layout_for_print": layout_parts_for_print,
     }
     exec(compile(script, "<ai_cad_script>", "exec"), ns, ns)
     if "build_model" in ns and callable(ns["build_model"]):
-        shape = ns["build_model"]()
+        raw_result = ns["build_model"]()
     elif "shape" in ns:
-        shape = ns["shape"]
+        raw_result = ns["shape"]
     elif "result" in ns:
-        shape = ns["result"]
+        raw_result = ns["result"]
     else:
-        raise ValueError("Script must define build_model() returning a Part.Shape.")
-    return validate_shape(shape, allow_multi_solid=allow_multi)
+        raise ValueError("Script must define build_model() returning a Part.Shape or dict of parts.")
+
+    if raw_result is None:
+        raise ValueError("build_model() returned None. End build_model() with 'return shape' or 'return {\"Part1\": shape1, ...}'.")
+    if hasattr(raw_result, "Shape") and not hasattr(raw_result, "isNull"):
+        raw_result = raw_result.Shape
+
+    if isinstance(raw_result, (dict, list, tuple)):
+        compound, placed = layout_parts_for_print(raw_result, gap=float(data.get("part_spacing", 12.0)))
+        return compound, placed
+
+    if allow_multi and hasattr(raw_result, "Solids") and len(raw_result.Solids) > 1:
+        solids = list(raw_result.Solids)
+        overlaps = False
+        for i in range(len(solids)):
+            for j in range(i + 1, len(solids)):
+                if solids[i].BoundBox.intersect(solids[j].BoundBox):
+                    overlaps = True
+                    break
+            if overlaps:
+                break
+        if overlaps or bool(data.get("auto_layout", True)):
+            compound, placed = layout_parts_for_print(raw_result, gap=float(data.get("part_spacing", 12.0)))
+            return compound, placed
+        return validate_shape(raw_result, allow_multi_solid=True), [("Part_{}".format(i + 1), s) for i, s in enumerate(solids)]
+
+    return validate_shape(raw_result, allow_multi_solid=allow_multi), None
 
 
 def main():
@@ -1423,17 +1527,20 @@ def main():
     write_status("running", design_name, "")
 
     mode = str(data.get("mode", "parametric")).strip().lower()
+    named_parts = None
     if mode == "freecad_script":
         log("Running in FreeCAD Script mode for: " + design_name)
-        shape = build_script_shape(data)
+        shape, named_parts = build_script_shape(data)
     else:
         log("Running in Parametric mode for: " + design_name)
         shape = build_parametric_shape(data)
 
-    metrics = compute_metrics(shape)
-    obj = save_and_export(shape, design_name)
+    metrics = compute_metrics(shape, named_parts=named_parts)
+    save_and_export(shape, design_name, named_parts=named_parts)
     write_status("success", design_name, "", metrics=metrics)
-    log("DYNAMIC CAD GENERATION SUCCESSFUL: {} | Volume={} mm3".format(design_name, metrics["volume_mm3"]))
+    log("DYNAMIC CAD GENERATION SUCCESSFUL: {} | Parts={} | Volume={} mm3".format(
+        design_name, metrics["parts_count"], metrics["volume_mm3"]
+    ))
 
 
 try:

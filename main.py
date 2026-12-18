@@ -472,6 +472,12 @@ def validate_freecad_script_ast(script: str) -> None:
             raise ValueError(f"Call to '{node.func.id}' is not allowed in FreeCAD scripts.")
         if isinstance(node, ast.FunctionDef) and node.name == "build_model":
             has_build_model = True
+            has_return = any(
+                isinstance(sub, ast.Return) and sub.value is not None
+                for sub in ast.walk(node)
+            )
+            if not has_return:
+                raise ValueError("build_model() must return a Part.Shape or a dict of named Part.Shape objects.")
 
     if not has_build_model:
         raise ValueError("FreeCAD script must define a function named 'build_model()' that returns a Part.Shape.")
