@@ -259,10 +259,10 @@ details.feat[open] summary { margin-bottom: 8px; padding-bottom: 6px; border-bot
       <textarea id="aiPrompt" rows="3" placeholder="Describe any 3D part or enclosure in plain English...&#10;Examples:&#10;• Design a 24-tooth spur gear, module 2, 10mm thick, 8mm center bore with keyway&#10;• Create a Raspberry Pi 4 enclosure with ventilation slots, USB/HDMI cutouts, and M2.5 standoffs&#10;• Make a heavy-duty NEMA 17 stepper motor L-bracket with two gusset ribs"></textarea>
 
       <div class="dropzone" id="imageDropZone" onclick="document.getElementById('imageInput').click()">
-        <span>📎 Optional: Click or drop <strong>multiple Images &amp; Documents</strong> (PNG, JPG, WebP, PDF, DOCX, TXT, CSV, JSON)</span>
+        <span>📎 Optional: Click or drop <strong>multiple Images, DXF Drawings &amp; Documents</strong> (PNG, JPG, WebP, DXF, PDF, DOCX, TXT, CSV, JSON)</span>
         <span class="note" id="imageFileLabel">0 files</span>
       </div>
-      <input type="file" id="imageInput" multiple accept="image/png,image/jpeg,image/webp,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml" class="hidden">
+      <input type="file" id="imageInput" multiple accept="image/png,image/jpeg,image/webp,.dxf,.pdf,.docx,.txt,.md,.csv,.json,.yaml,.yml" class="hidden">
       <div id="imagePreviewWrap" class="hidden" style="margin-top:8px;">
         <div id="attachmentsList" style="display:flex; flex-wrap:wrap; gap:8px;"></div>
         <div class="btn-row" style="margin-top:6px;">
@@ -723,7 +723,7 @@ function renderAttachments() {
     } else {
       var ico = document.createElement("div");
       ico.style.cssText = "height:38px; width:38px; display:flex; align-items:center; justify-content:center; border-radius:5px; background:#1e293b; border:1px solid #3b82f6; font-size:18px;";
-      ico.textContent = "📄";
+      ico.textContent = /\.dxf$/i.test(f.name) ? "📐" : "📄";
       card.appendChild(ico);
     }
     var info = document.createElement("div");

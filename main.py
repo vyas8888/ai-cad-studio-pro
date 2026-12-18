@@ -828,6 +828,188 @@ def _extract_docx_text(file_bytes: bytes) -> str:
     return text[:60000]
 
 
+def _extract_dxf_summary(file_bytes: bytes) -> str:
+    if file_bytes.startswith(b"AutoCAD Binary DXF"):
+        raise HTTPException(400, "Binary DXF is not supported. Please save/export the drawing as ASCII DXF.")
+    raw = file_bytes.decode("utf-8", errors="replace")
+    lines = raw.splitlines()
+    if len(lines) < 4:
+        raise HTTPException(400, "Invalid or empty DXF file.")
+
+    pairs = []
+    i = 0
+    n = len(lines)
+    while i + 1 < n:
+        pairs.append((lines[i].strip(), lines[i + 1].strip()))
+        i += 2
+
+    unit_map = {"0": "unitless", "1": "inches", "2": "feet", "4": "mm", "5": "cm", "6": "m"}
+    insunits = "unknown"
+    section = None
+    cur_var = None
+    in_entities = False
+    cur_ent = None
+    polyline_active = None
+
+    circles, arcs, lwpolys, lines_ent, texts = [], [], [], [], []
+    layers = set()
+    xs, ys = [], []
+
+    def _f(v, default=0.0):
+        try:
+            return float(v)
+        except Exception:
+            return default
+
+    def _flush_entity(ent):
+        if not ent:
+            return
+        etype = ent["type"]
+        layer = ent.get("layer", "0")
+        layers.add(layer)
+        if etype == "LINE":
+            x1, y1 = _f(ent.get("10")), _f(ent.get("20"))
+            x2, y2 = _f(ent.get("11")), _f(ent.get("21"))
+            xs.extend([x1, x2]); ys.extend([y1, y2])
+            lines_ent.append((layer, round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3)))
+        elif etype == "CIRCLE":
+            cx, cy, r = _f(ent.get("10")), _f(ent.get("20")), _f(ent.get("40"))
+            xs.extend([cx - r, cx + r]); ys.extend([cy - r, cy + r])
+            circles.append((layer, round(cx, 3), round(cy, 3), round(r, 3)))
+        elif etype == "ARC":
+            cx, cy, r = _f(ent.get("10")), _f(ent.get("20")), _f(ent.get("40"))
+            a0, a1 = _f(ent.get("50")), _f(ent.get("51"))
+            xs.extend([cx - r, cx + r]); ys.extend([cy - r, cy + r])
+            arcs.append((layer, round(cx, 3), round(cy, 3), round(r, 3), round(a0, 2), round(a1, 2)))
+        elif etype == "LWPOLYLINE":
+            pts = ent.get("pts", [])
+            if pts:
+                for px, py in pts:
+                    xs.append(px); ys.append(py)
+                closed = bool(int(_f(ent.get("70", 0))) & 1)
+                lwpolys.append((layer, closed, [(round(px, 3), round(py, 3)) for px, py in pts]))
+        elif etype in ("TEXT", "MTEXT"):
+            txt = (ent.get("text", "") or "").replace("\\P", " ").strip()
+            if txt:
+                texts.append((layer, round(_f(ent.get("10")), 3), round(_f(ent.get("20")), 3), txt))
+
+    idx = 0
+    while idx < len(pairs):
+        code, val = pairs[idx]
+        idx += 1
+        if code == "0" and val == "SECTION":
+            if idx < len(pairs) and pairs[idx][0] == "2":
+                section = pairs[idx][1].upper()
+                in_entities = (section == "ENTITIES")
+                idx += 1
+            continue
+        if code == "0" and val == "ENDSEC":
+            _flush_entity(cur_ent)
+            cur_ent = None
+            if polyline_active and polyline_active.get("pts"):
+                lwpolys.append((polyline_active["layer"], polyline_active["closed"], polyline_active["pts"]))
+            polyline_active = None
+            section = None
+            in_entities = False
+            continue
+
+        if section == "HEADER":
+            if code == "9":
+                cur_var = val
+            elif cur_var == "$INSUNITS" and code == "70":
+                insunits = unit_map.get(val, val)
+            continue
+
+        if not in_entities:
+            continue
+
+        if code == "0":
+            _flush_entity(cur_ent)
+            cur_ent = None
+            if val == "POLYLINE":
+                polyline_active = {"layer": "0", "closed": False, "pts": [], "in_header": True}
+            elif val == "VERTEX" and polyline_active is not None:
+                polyline_active["in_header"] = False
+                cur_ent = {"type": "POLY_VERTEX"}
+            elif val == "SEQEND" and polyline_active is not None:
+                if polyline_active["pts"]:
+                    lwpolys.append((polyline_active["layer"], polyline_active["closed"], polyline_active["pts"]))
+                polyline_active = None
+            else:
+                cur_ent = {"type": val.upper(), "pts": [], "text": ""}
+            continue
+
+        if polyline_active is not None and polyline_active["in_header"]:
+            if code == "8":
+                polyline_active["layer"] = val
+            elif code == "70":
+                polyline_active["closed"] = bool(int(_f(val, 0)) & 1)
+            continue
+
+        if cur_ent is None:
+            continue
+
+        if cur_ent["type"] == "POLY_VERTEX" and polyline_active is not None:
+            if code == "10":
+                cur_ent["_x"] = _f(val)
+            elif code == "20":
+                x_v = cur_ent.get("_x", 0.0)
+                y_v = _f(val)
+                xs.append(x_v); ys.append(y_v)
+                polyline_active["pts"].append((round(x_v, 3), round(y_v, 3)))
+            continue
+
+        if code == "8":
+            cur_ent["layer"] = val
+        elif cur_ent["type"] == "LWPOLYLINE":
+            if code == "10":
+                cur_ent["_px"] = _f(val)
+            elif code == "20":
+                cur_ent["pts"].append((cur_ent.get("_px", 0.0), _f(val)))
+            else:
+                cur_ent[code] = val
+        elif cur_ent["type"] in ("TEXT", "MTEXT") and code in ("1", "3"):
+            cur_ent["text"] = cur_ent.get("text", "") + val
+        else:
+            cur_ent[code] = val
+
+    if not (circles or arcs or lwpolys or lines_ent or texts):
+        raise HTTPException(400, "No readable 2D geometry entities found in this DXF file.")
+
+    out = [f"DXF Units ($INSUNITS): {insunits}", f"Layers: {', '.join(sorted(layers)) or '0'}"]
+    if xs and ys:
+        xmin, xmax = round(min(xs), 3), round(max(xs), 3)
+        ymin, ymax = round(min(ys), 3), round(max(ys), 3)
+        out.append(
+            f"Overall 2D Bounding Box: X=[{xmin}, {xmax}] (width={round(xmax - xmin, 3)}), "
+            f"Y=[{ymin}, {ymax}] (height={round(ymax - ymin, 3)})"
+        )
+    if lwpolys:
+        out.append(f"\nPolylines ({len(lwpolys)}):")
+        for idx_p, (lay, closed, pts) in enumerate(lwpolys[:40], 1):
+            pts_str = ", ".join(f"[{p[0]}, {p[1]}]" for p in pts[:60])
+            suffix = " ..." if len(pts) > 60 else ""
+            out.append(f"  {idx_p}. layer={lay}, closed={closed}, vertices=[{pts_str}{suffix}]")
+    if circles:
+        out.append(f"\nCircles ({len(circles)}):")
+        for idx_c, (lay, cx, cy, r) in enumerate(circles[:100], 1):
+            out.append(f"  {idx_c}. layer={lay}, center=({cx}, {cy}), radius={r}, diameter={round(2*r, 3)}")
+    if arcs:
+        out.append(f"\nArcs ({len(arcs)}):")
+        for idx_a, (lay, cx, cy, r, a0, a1) in enumerate(arcs[:60], 1):
+            out.append(f"  {idx_a}. layer={lay}, center=({cx}, {cy}), radius={r}, angles=({a0}..{a1} deg)")
+    if lines_ent:
+        out.append(f"\nLines ({len(lines_ent)}):")
+        for idx_l, (lay, x1, y1, x2, y2) in enumerate(lines_ent[:120], 1):
+            out.append(f"  {idx_l}. layer={lay}, ({x1}, {y1}) -> ({x2}, {y2})")
+    if texts:
+        out.append(f"\nText / Dimension Callouts ({len(texts)}):")
+        for idx_t, (lay, tx, ty, txt) in enumerate(texts[:80], 1):
+            out.append(f"  {idx_t}. [{lay} @ ({tx}, {ty})]: {txt}")
+
+    return "\n".join(out)[:60000]
+
+
 def extract_uploaded_attachment(filename: str, content_type: str, file_bytes: bytes):
     if not file_bytes:
         raise HTTPException(400, "Uploaded file is empty.")
@@ -847,6 +1029,9 @@ def extract_uploaded_attachment(filename: str, content_type: str, file_bytes: by
     if ext == ".pdf" or ctype == "application/pdf":
         return safe_name, file_bytes, "application/pdf", None
 
+    if ext == ".dxf" or ctype in ("application/dxf", "image/vnd.dxf", "image/x-dxf"):
+        return safe_name, None, None, _extract_dxf_summary(file_bytes)
+
     if ext == ".docx" or ctype == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
         return safe_name, None, None, _extract_docx_text(file_bytes)
 
@@ -858,7 +1043,7 @@ def extract_uploaded_attachment(filename: str, content_type: str, file_bytes: by
 
     raise HTTPException(
         400,
-        "Unsupported file type. Upload an image (PNG, JPG, WebP) or document (PDF, DOCX, TXT, MD, CSV, JSON).",
+        "Unsupported file type. Upload an image (PNG, JPG, WebP), CAD drawing (DXF), or document (PDF, DOCX, TXT, MD, CSV, JSON).",
     )
 
 
