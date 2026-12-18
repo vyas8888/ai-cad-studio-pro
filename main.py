@@ -35,26 +35,28 @@ gemini_client = (
     genai.Client(
         api_key=GEMINI_API_KEY,
         http_options=genai_types.HttpOptions(
-            timeout=90000,
-            retry_options=genai_types.HttpRetryOptions(attempts=2),
+            timeout=45000,
+            retry_options=genai_types.HttpRetryOptions(attempts=1),
         ),
     )
     if GEMINI_API_KEY
     else None
 )
-DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite") or "gemini-3.5-flash-lite"
 ALLOWED_MODELS = [
     "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
     "gemini-3.6-flash",
+    "gemini-4-hydrogen",
     "gemini-3.5-flash",
     "gemini-3.8-flash",
 ]
 FALLBACK_MODELS = [
     "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
+    "gemini-3.1-flash-lite",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
+    "gemini-4-hydrogen",
 ]
 
 # ---------- AUTH ----------
@@ -486,7 +488,7 @@ def validate_freecad_script_ast(script: str) -> None:
 def resolve_model(requested: Optional[str]) -> str:
     if requested and requested in ALLOWED_MODELS:
         return requested
-    return DEFAULT_GEMINI_MODEL
+    return DEFAULT_GEMINI_MODEL if DEFAULT_GEMINI_MODEL in ALLOWED_MODELS else "gemini-3.5-flash-lite"
 
 
 # ---------- AI PROMPTS ----------
@@ -498,9 +500,16 @@ You support TWO CAD generation modes:
 1. "parametric": Best for enclosures, boxes, housings, panels, cylindrical flanges, cups, sensor blocks.
 2. "freecad_script": Best for ANY custom or complex 3D mechanical part that is NOT a simple box/cylinder enclosure — e.g. spur/bevel gears, pulleys, L-brackets with gussets, heatsinks with fin arrays, impellers/turbines, pipe elbows/tees/manifolds, ergonomic handles, hinges, clamps, wrenches, knurled knobs, springs, brackets, custom assemblies, lofted/swept parts.
 
-CRITICAL ENGINEERING POLICY:
-- NEVER reject a normal design request with "needs_clarification" just because exact millimeter dimensions were not specified!
-- If the user gives a functional prompt (e.g. "Raspberry Pi 4 case with vents", "20-tooth spur gear", "NEMA 17 L-bracket", "finned heatsink", "desk phone stand"), infer standard real-world engineering dimensions in mm and document your chosen dimensions in "design_notes".
+CRITICAL ENGINEERING POLICY — DETAILED INSPECTION FOR EVERY DESIGN:
+- NEVER simplify a real product or mechanical part into plain bare boxes or featureless cylinders!
+- Before generating geometry, ALWAYS perform a thorough engineering inspection in "design_notes" covering:
+  1. Object identity & realistic real-world scale in mm (infer engineering dimensions if unspecified — NEVER reject with "needs_clarification" for normal requests).
+  2. Complete category feature checklist (include EVERY applicable mechanical feature):
+     * Enclosures / Medical & Electronic Housings: hollow shell (2.5-3.5 mm wall), recessed bezel/screen cutouts, button/LED/port holes, ventilation louver slots, internal PCB standoffs/screw bosses, snap lips/flanges, outer fillets/chamfers.
+     * Fluidic / Vessels / Valves / Pipes / Filters / Caps: open hollow bores, flared collars, stepped cylinder retention/thread rings, radial side ports with stepped collars & channels, annular O-ring grooves, domed caps with outer grip ribs, knurled protector caps.
+     * Brackets / Mounts / Frames / Hinges: flanges, counterbored/countersunk fastener patterns, triangular gusset ribs, bearing/shaft bores, edge fillets.
+     * Precision Hardware (Gears, Pulleys, Impellers, Heatsinks, Knobs): full radial loops of teeth/fins/blades/knurling flutes, stepped hubs, shaft bores/keyways, chamfers.
+  3. Multi-Part / Assembly Plan: if multiple separate or mating components exist (or exploded diagram), use Option C (`dict` of separate solids) with 0.25-0.35 mm slip-fit clearances and flat Z=0 print orientation.
 - Only return "needs_clarification" if the request is completely meaningless (e.g. "asdf" or "make something").
 
 === OUTPUT FORMAT ===
@@ -508,7 +517,7 @@ Option A — Parametric Mode:
 {
   "status": "success",
   "mode": "parametric",
-  "design_notes": "Brief engineering summary of dimensions and features chosen.",
+  "design_notes": "DETAILED INSPECTION REPORT: (1) Product & overall mm scale, (2) Every feature inspected & built (walls, cutouts, bosses, ribs, holes, slots, fillets), (3) Fit & printability.",
   "questions": [],
   "design": {
     "mode": "parametric",
@@ -549,7 +558,7 @@ Option B — FreeCAD Script Mode (preferred for single mechanical parts like gea
 {
   "status": "success",
   "mode": "freecad_script",
-  "design_notes": "Brief engineering summary of the geometry, key dimensions (mm), and features.",
+  "design_notes": "DETAILED INSPECTION REPORT: (1) Part & mm scale, (2) Every inspected feature (profiles, bores, ribs, flanges, teeth/knurling, fillets), (3) Structural & boolean plan.",
   "questions": [],
   "design": {
     "mode": "freecad_script",
@@ -560,11 +569,11 @@ Option B — FreeCAD Script Mode (preferred for single mechanical parts like gea
   }
 }
 
-Option C — Multi-Part 3D-Printable Assembly Kit (USE THIS whenever the user asks for separate parts, a kit, multiple components, base+lid, housing+caps, dialyzer parts, or parts to assemble after 3D printing):
+Option C — Multi-Part 3D-Printable Assembly Kit (USE THIS whenever the user asks for separate parts, an assembly, a kit, multiple components, base+lid, housing+caps, or an exploded view):
 {
   "status": "success",
   "mode": "freecad_script",
-  "design_notes": "List each separate printable part, its role, and mating assembly clearances (e.g. 0.25mm slip-fit).",
+  "design_notes": "DETAILED INSPECTION REPORT: List every separate component, every sub-feature inspected on each part, mating assembly clearances (0.25-0.35mm), and Z=0 print orientation.",
   "questions": [],
   "design": {
     "mode": "freecad_script",
@@ -723,7 +732,12 @@ def call_gemini_cad(contents, model_name: str) -> dict:
                 last_err = str(gemini_error)
                 is_fallbackable = any(
                     code in last_err.upper()
-                    for code in ("503", "504", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND", "TIMEOUT", "TIMED OUT", "DEADLINE")
+                    for code in (
+                        "500", "502", "503", "504", "UNAVAILABLE", "INTERNAL", "BAD_GATEWAY",
+                        "429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND",
+                        "TIMEOUT", "TIMED OUT", "DEADLINE",
+                        "10054", "CONNECTION", "RESET", "CLOSED", "ABORTED", "DISCONNECTED",
+                    )
                 )
                 if is_fallbackable:
                     saw_unavailable = True
@@ -1108,6 +1122,27 @@ def extract_uploaded_attachment(filename: str, content_type: str, file_bytes: by
     )
 
 
+UNIVERSAL_CAD_GEOMETRY_RULES = """
+=== MANDATORY GEOMETRY & BOOLEAN CONSTRUCTION RULES (ALL DESIGNS) ===
+When building any 3D CAD model (from text prompts, images, DXFs, or specs), DO NOT oversimplify it into bare blocks or featureless cylinders!
+1. BOOLEAN ORDER & CUTTER RULES (CRITICAL — NEVER PLUG OR SLICE A PART!):
+   - ALWAYS fuse ALL exterior features FIRST while solid (outer shells, flared cones, collars, thread rings, ribs, gussets, bosses, nozzles, teeth/fins, and side ports)!
+   - Cut ALL interior bores, socket cavities, recesses, and port channels LAST (extending cutters >= 2 mm past faces) so internal passages stay 100% open!
+   - EXTERNAL GROOVES: NEVER cut a solid makeCylinder(R, ...) to make an outside groove (that slices the part into floating pieces!). Always use an annular ring cutter: makeCylinder(R_out + 2, h, ...).cut(makeCylinder(R_out - depth, h + 2, ...)).
+   - CAPS / DOMES WITH NOZZLES: First build a straight cylindrical skirt (radius R_cap, height H_skirt >= 12 mm), fuse a cone/dome overlapping >= 2 mm in Z, fuse nozzles/ribs overlapping >= 1.5 mm, and cut the inner socket ONLY inside the straight skirt (r_socket <= R_cap - 2.5, h_socket <= H_skirt - 1.5) so it NEVER breaches the taper!
+   - SIDE PORTS / BRANCHES: Overlap >= 3 mm deep into the main wall (start port cylinders from centerline or r_in, NOT at r_out).
+   - CLAMP SLITS / FLEX SLOTS: Cut a clamping slit on ONE radial side only (e.g. X=[0..R_out+1]), NEVER across the full diameter (-R_out..+R_out), or it slices the ring in half!
+   - Every named part in a Multi-Part dict MUST remain 1 single connected solid (len(Solids) == 1).
+2. PART ORIENTATION FOR 3D PRINTING:
+   - Build caps, rings, flanges, gears, brackets, and O-rings upright along +Z (Vector(0,0,1)) with their flat/open base at Z=0 so they sit flat on the print bed.
+   - Match port directions and ratios visible in any image (e.g., if side ports point in the same direction, align them identically).
+3. UNIVERSAL FEATURE FIDELITY:
+   - Threaded / ribbed necks: NEVER use Part.makeTorus for thread/collar rings on a body (torus tangent lines fail to fuse!). Fuse solid Part.makeCylinder(R_neck + 1.2, 1.5, ...) rings BEFORE cutting bores. Use Part.makeTorus ONLY for standalone O-rings!
+   - Caps / Knobs / Grips: Add radial arrays (`for i in range(N):`) of outer grip ribs, lugs, or knurling flutes — NEVER return a featureless puck when ribs/knurling are appropriate!
+   - Enclosures / Cases: Include realistic wall thickness (2.5-3.5 mm), screen/display recesses, button/connector cutouts, vent slots, internal mounting standoffs/bosses, and outer edge fillets.
+"""
+
+
 def build_prompt_contents(
     prompt: str,
     current_design: Optional[dict],
@@ -1144,7 +1179,12 @@ def build_prompt_contents(
             )
         doc_ctx = "".join(blocks)
 
-    text_prompt = f"{HYBRID_CAD_INSTRUCTION}{mode_hint}{edit_ctx}{doc_ctx}\nUSER REQUEST:\n{prompt}"
+    attach_note = (
+        "\nATTACHMENT INSPECTION REQUIREMENT: Inspect EVERY visible feature, count, proportion, port, rib, cutout, and labeled sub-part in the attached files and list them in design_notes before coding.\n"
+        if (binary_parts or doc_sections)
+        else ""
+    )
+    text_prompt = f"{HYBRID_CAD_INSTRUCTION}{UNIVERSAL_CAD_GEOMETRY_RULES}{attach_note}{mode_hint}{edit_ctx}{doc_ctx}\nUSER REQUEST:\n{prompt}"
     if binary_parts:
         parts = [genai_types.Part.from_text(text=text_prompt)]
         for _, fbytes, fmime in binary_parts:
@@ -1201,7 +1241,9 @@ def run_ai_cad_with_repair(contents, model_name: str, auto_generate: bool = True
             f"The previous CAD design failed validation/FreeCAD execution with this exact error:\n"
             f"ERROR: {last_error}\n\n"
             f"PREVIOUS DESIGN JSON:\n{json.dumps(raw_design, indent=2)}\n\n"
-            f"Fix the geometry, coordinates, fillet/chamfer clearances, or FreeCAD script so each part builds cleanly as a valid solid in mm. Return ONLY raw JSON."
+            f"Fix the geometry, coordinates, fillet/chamfer clearances, or FreeCAD script so each part builds cleanly as a single valid solid in mm. "
+            f"(Tip: if a cap/cone split into 2 solids, use a straight cylindrical skirt beneath the cone and keep socket cutter radius <= skirt_r - 2.5 and height <= skirt_h - 1.5; if a clamp/coupler split in half, cut the slit on ONE radial side [0..R+1] only instead of full diameter [-R..+R]; overlap fused bosses/collars >= 2mm.) "
+            f"Do NOT drop existing visual details (keep side ports, stepped collars, grip ribs, knurling flutes, nozzles, and hollow bores). Return ONLY raw JSON."
         )
         repaired = call_gemini_cad(repair_prompt, model_name)
         if repaired.get("status") != "success" or not isinstance(repaired.get("design"), dict):
@@ -1387,10 +1429,11 @@ async def _handle_files_cad(
 
     joined_names = ", ".join(names_list)
     default_msg = (
-        f"Analyze all attached files ({joined_names}) together and generate an accurate 3D CAD model in mm. "
-        "Estimate realistic engineering dimensions if exact numbers are not given in the image. "
-        "If the image shows an exploded diagram or multiple separate components (e.g. numbered 01, 02, 03...), "
-        "generate a Multi-Part Kit (layout_for_print=true, parts=[...]) so each component can be 3D-printed separately on Z=0 and assembled."
+        f"Analyze all attached files ({joined_names}) in full mechanical detail and generate an accurate, high-detail 3D CAD model in mm. "
+        "Estimate realistic engineering dimensions if exact numbers are not written in the image. "
+        "Reconstruct ALL visible features (side ports, collars, ribs, flanges, domed/tapered caps, knurling, hollow bores). "
+        "If the image shows an exploded diagram or multiple labeled components (e.g. 01, 02, 03...), "
+        "use Option C (mode='freecad_script', allow_multi_solid=true, auto_layout=true) so build_model() returns a Python dict mapping each unique component name to its separate printable Part.Shape."
     )
     user_text = prompt.strip() or default_msg
     contents = build_prompt_contents(
@@ -1400,7 +1443,11 @@ async def _handle_files_cad(
         binary_parts=binary_parts,
         doc_sections=doc_sections,
     )
-    return run_ai_cad_with_repair(contents, resolve_model(model), auto_generate=auto_generate)
+    return run_ai_cad_with_repair(
+        contents,
+        resolve_model(model),
+        auto_generate=auto_generate,
+    )
 
 
 @app.post("/prompt-file-to-cad", dependencies=[Depends(require_auth), Depends(check_rate_limit)])

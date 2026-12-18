@@ -1246,6 +1246,19 @@ def layout_parts_for_print(parts_input, gap=12.0):
         shp = shp.removeSplitter()
         if shp.isNull() or not shp.isValid() or shp.Volume <= 0:
             raise ValueError("Part '{}' has empty, invalid, or zero-volume geometry.".format(name))
+        if isinstance(parts_input, dict) and hasattr(shp, "Solids") and len(shp.Solids) > 1:
+            boxes = []
+            for s_idx, sub in enumerate(shp.Solids[:5], start=1):
+                sb = sub.BoundBox
+                boxes.append("S{}:X[{:.1f}..{:.1f}],Y[{:.1f}..{:.1f}],Z[{:.1f}..{:.1f}]".format(
+                    s_idx, sb.XMin, sb.XMax, sb.YMin, sb.YMax, sb.ZMin, sb.ZMax
+                ))
+            raise ValueError(
+                "Part '{}' split into {} disconnected solids ({}). "
+                "Overlap disconnected sub-parts >= 0.5mm into the main body, fuse solids before cutting bores, and use annular ring cutters for outside grooves.".format(
+                    name, len(shp.Solids), "; ".join(boxes)
+                )
+            )
         validated_parts.append((name, shp))
 
     if not validated_parts:
