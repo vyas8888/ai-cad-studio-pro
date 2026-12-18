@@ -353,6 +353,8 @@ class ScriptCADDesign(BaseModel):
     unit: Literal["mm"] = "mm"
     script: str = Field(min_length=20, max_length=30000)
     allow_multi_solid: bool = False
+    auto_layout: bool = True
+    part_spacing: float = 12.0
     design_notes: Optional[str] = None
 
 
@@ -367,7 +369,7 @@ class DesignPrompt(BaseModel):
     prompt: str = Field(min_length=3, max_length=8000)
     model: Optional[str] = None
     current_design: Optional[dict] = None
-    force_mode: Optional[Literal["auto", "parametric", "freecad_script"]] = "auto"
+    force_mode: Optional[Literal["auto", "parametric", "freecad_script", "multi_part"]] = "auto"
 
 
 # ---------- VALIDATION & AST SECURITY ----------
@@ -537,7 +539,7 @@ Coordinate rules for Parametric Mode:
 - Never enable both draft and taper. Never overlap fillet and chamfer targets.
 - Bosses/additives/extrusions MUST overlap or touch the main body (>= 0.1 mm) so the final model is 1 connected solid!
 
-Option B — FreeCAD Script Mode (preferred for gears, brackets, heatsinks, pipe fittings, handles, mechanical parts, custom profiles):
+Option B — FreeCAD Script Mode (preferred for single mechanical parts like gears, brackets, heatsinks, pipe fittings, handles):
 {
   "status": "success",
   "mode": "freecad_script",
@@ -552,14 +554,37 @@ Option B — FreeCAD Script Mode (preferred for gears, brackets, heatsinks, pipe
   }
 }
 
-Strict Rules for "script" in FreeCAD Script Mode:
-1. DO NOT write any `import` statements. Pre-loaded globals are: `App`, `FreeCAD`, `Part`, `Vector`, `Matrix`, `Rotation`, `Placement`, `math`.
-2. Define `def build_model():` returning ONE valid solid `Part.Shape` (in mm).
-3. Ensure all fused sub-parts overlap by at least 0.1 mm so `len(shape.Solids) == 1`.
+Option C — Multi-Part 3D-Printable Assembly Kit (USE THIS whenever the user asks for separate parts, a kit, multiple components, base+lid, housing+caps, dialyzer parts, or parts to assemble after 3D printing):
+{
+  "status": "success",
+  "mode": "freecad_script",
+  "design_notes": "List each separate printable part, its role, and mating assembly clearances (e.g. 0.25mm slip-fit).",
+  "questions": [],
+  "design": {
+    "mode": "freecad_script",
+    "design_name": "Short_Kit_Name",
+    "unit": "mm",
+    "allow_multi_solid": true,
+    "auto_layout": true,
+    "part_spacing": 12.0,
+    "script": "def build_model():\n    # Build each part cleanly as its own solid\n    housing = ...\n    top_cap = ...\n    bottom_cap = ...\n    return {\n        \"Main_Housing\": housing,\n        \"Top_Cap\": top_cap,\n        \"Bottom_Cap\": bottom_cap\n    }"
+  }
+}
+
+Strict Rules for Multi-Part Kits (Option C):
+- Return a Python `dict` mapping each part's short name to its own valid single solid `Part.Shape`.
+- DO NOT fuse separate parts together! The CAD engine automatically places every part flat on Z=0 side-by-side with `part_spacing` mm gap on a single print plate (and exports them as separate named bodies inside `.FCStd` + combined `.STEP`/`.STL`).
+- Design realistic 3D-printing assembly tolerances: 0.25 mm radial / 0.30 mm axial clearance on mating spigots, socket lips, screw bosses, or snap rings so the printed parts fit together cleanly!
+- Orient each part in its best 3D-printing orientation (flat face down).
+
+Strict Rules for "script" in FreeCAD Script Mode (Options B & C):
+1. DO NOT write any unauthorized imports. Pre-loaded globals are: `App`, `FreeCAD`, `Part`, `Vector`, `Matrix`, `Rotation`, `Placement`, `math`, `layout_for_print`.
+2. Define `def build_model():` returning ONE valid solid `Part.Shape` (Option B) OR a `dict` of named valid solid `Part.Shape`s (Option C).
+3. Inside each individual solid, ensure all fused sub-parts overlap by at least 0.1 mm so that part is 1 connected solid.
 4. For boolean cuts, extend the cutter tool 1.0 mm past entry/exit surfaces to avoid coplanar artifacts.
 5. For `Part.makePolygon(pts)` -> `Part.Face(wire)`: ALWAYS close the polygon (`pts + [pts[0]]`) and check no duplicate consecutive points.
 6. Wrap optional `makeFillet` / `makeChamfer` calls carefully (filtering valid edges and checking radius < min_edge/3, or wrapping non-critical fillets in `try/except` so a tricky edge never breaks the build).
-7. Use `removeSplitter()` before returning if appropriate, and ensure `shape.isValid()` and `shape.Volume > 0`.
+7. Use `removeSplitter()` before returning if appropriate, and ensure every shape has `isValid()` and `Volume > 0`.
 """
 
 
@@ -849,6 +874,11 @@ def build_prompt_contents(
         mode_hint = "\nMODE REQUIREMENT: You MUST return mode='parametric' JSON.\n"
     elif force_mode == "freecad_script":
         mode_hint = "\nMODE REQUIREMENT: You MUST return mode='freecad_script' JSON with build_model().\n"
+    elif force_mode == "multi_part":
+        mode_hint = (
+            "\nMODE REQUIREMENT: You MUST return Option C (Multi-Part 3D-Printable Kit): "
+            "mode='freecad_script', allow_multi_solid=true, auto_layout=true, and build_model() returning a dict of separate named Part.Shape objects with 0.25mm mating assembly clearances.\n"
+        )
 
     edit_ctx = ""
     if current_design:
@@ -925,7 +955,7 @@ def run_ai_cad_with_repair(contents, model_name: str, auto_generate: bool = True
             f"The previous CAD design failed validation/FreeCAD execution with this exact error:\n"
             f"ERROR: {last_error}\n\n"
             f"PREVIOUS DESIGN JSON:\n{json.dumps(raw_design, indent=2)}\n\n"
-            f"Fix the geometry, coordinates, fillet/chamfer clearances, or FreeCAD script so it builds cleanly as 1 valid connected solid in mm. Return ONLY raw JSON."
+            f"Fix the geometry, coordinates, fillet/chamfer clearances, or FreeCAD script so each part builds cleanly as a valid solid in mm. Return ONLY raw JSON."
         )
         repaired = call_gemini_cad(repair_prompt, model_name)
         if repaired.get("status") != "success" or not isinstance(repaired.get("design"), dict):

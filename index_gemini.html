@@ -240,6 +240,7 @@ details.feat[open] summary { margin-bottom: 8px; padding-bottom: 6px; border-bot
     </select>
     <select id="forceModeSelect" class="compact" title="Generation Mode">
       <option value="auto">Mode: Auto Hybrid</option>
+      <option value="multi_part">Mode: Multi-Part Kit (3D Print &amp; Assemble)</option>
       <option value="parametric">Mode: Parametric Enclosure</option>
       <option value="freecad_script">Mode: FreeCAD Python Script</option>
     </select>
@@ -289,10 +290,11 @@ details.feat[open] summary { margin-bottom: 8px; padding-bottom: 6px; border-bot
       </div>
 
       <div class="chips">
-        <button type="button" class="chip" onclick="useSamplePrompt('Design a 24-tooth involute-style spur gear, 48mm pitch diameter, 10mm thickness, 8mm center shaft bore, and chamfered rim.')">Spur Gear</button>
-        <button type="button" class="chip" onclick="useSamplePrompt('Make a heavy-duty NEMA 17 stepper motor L-bracket, 5mm thick aluminum style, with 22mm pilot hole, four M3 mounting holes on 31mm spacing, base mounting slots, and two triangular gusset ribs.')">NEMA 17 Bracket</button>
-        <button type="button" class="chip" onclick="useSamplePrompt('Create an extruded aluminum heatsink 80x60mm base, 4mm base thickness, with 11 vertical cooling fins 22mm tall and 4 corner M3 mounting holes.')">Finned Heatsink</button>
-        <button type="button" class="chip" onclick="useSamplePrompt('Design a vented Raspberry Pi 4 enclosure box with 2.5mm walls, open top, 4 internal M2.5 PCB standoffs, side port cutouts, and 2mm rounded outer edges.')">RPi 4 Enclosure</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Design a medical hollow-fiber dialyzer as separate 3D-printable parts to assemble later: (1) cylindrical main housing shell 44mm OD, 3mm wall, 140mm tall with two side dialysate barbed ports, (2) removable top arterial header cap with central blood port and 0.25mm slip-fit collar, (3) removable bottom venous header cap with central blood port and 0.25mm slip-fit collar, and (4) internal potting retainer ring.', 'multi_part')">Dialyzer Multi-Part Kit</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Create a 2-part snap-fit electronics enclosure kit (Base_Tray + Top_Lid) 100x70x32mm with 2.5mm walls, 4 corner screw standoffs in the base, matching alignment lip with 0.25mm clearance, and vent slots in the lid.', 'multi_part')">2-Part Box + Lid</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Design a 24-tooth involute-style spur gear, 48mm pitch diameter, 10mm thickness, 8mm center shaft bore, and chamfered rim.', 'auto')">Spur Gear</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Make a heavy-duty NEMA 17 stepper motor L-bracket, 5mm thick aluminum style, with 22mm pilot hole, four M3 mounting holes on 31mm spacing, base mounting slots, and two triangular gusset ribs.', 'auto')">NEMA 17 Bracket</button>
+        <button type="button" class="chip" onclick="useSamplePrompt('Create an extruded aluminum heatsink 80x60mm base, 4mm base thickness, with 11 vertical cooling fins 22mm tall and 4 corner M3 mounting holes.', 'auto')">Finned Heatsink</button>
         <button type="button" class="chip" onclick="loadPreset('monitor')">Preset: Patient Monitor</button>
         <button type="button" class="chip" onclick="loadPreset('flange')">Preset: Cylinder Flange</button>
         <button type="button" class="chip" onclick="loadPreset('taper')">Preset: Tapered Sensor</button>
@@ -747,9 +749,12 @@ function clearImage() {
   renderAttachments();
 }
 
-function useSamplePrompt(text) {
+function useSamplePrompt(text, modeOverride) {
   document.getElementById("aiPrompt").value = text;
   document.getElementById("iterativeMode").checked = false;
+  if (modeOverride) {
+    document.getElementById("forceModeSelect").value = modeOverride;
+  }
   document.getElementById("aiPrompt").focus();
 }
 
@@ -1115,7 +1120,8 @@ async function presentBuildResult(data) {
   }
   document.getElementById("outputBar").classList.remove("hidden");
   document.getElementById("activeDesignTitle").textContent = data.design_name;
-  document.getElementById("activeDesignMode").textContent = "Mode: " + (data.mode || "parametric");
+  var pCount = (data.metrics && data.metrics.parts_count) ? data.metrics.parts_count : 1;
+  document.getElementById("activeDesignMode").textContent = "Mode: " + (data.mode || "parametric") + (pCount > 1 ? (" (" + pCount + " printable parts)") : "");
   document.getElementById("activeOutputPath").textContent = "Saved to Output Folder: " + (data.output_folder || "Dynamic_Output");
 
   var dlEl = document.getElementById("downloads");
@@ -1152,7 +1158,8 @@ function updateTelemetry(m) {
   var cm3 = (m.volume_mm3 || 0) / 1000.0;
   document.getElementById("teleVol").textContent = cm3 >= 1 ? (cm3.toFixed(2) + " cm³") : ((m.volume_mm3 || 0).toFixed(1) + " mm³");
   document.getElementById("teleArea").textContent = ((m.surface_area_mm2 || 0) / 100.0).toFixed(2) + " cm²";
-  document.getElementById("teleTopo").textContent = (m.solids_count || 1) + "S / " + (m.faces_count || 0) + "F / " + (m.edges_count || 0) + "E";
+  var pCount = m.parts_count || m.solids_count || 1;
+  document.getElementById("teleTopo").textContent = pCount + (pCount > 1 ? " Parts / " : "S / ") + (m.faces_count || 0) + "F / " + (m.edges_count || 0) + "E";
 }
 
 // ---------- PRIMARY 1-CLICK PROMPT -> 3D PIPELINE ----------
@@ -1225,7 +1232,13 @@ async function promptToCAD(autoGenerate) {
 
     if (autoGenerate) {
       await presentBuildResult(data);
-      addChatMsg("Built " + data.design_name + " (.FCStd, .STEP, .STL) in Output Folder (" + sec + "s).", "success");
+      var partsTxt = "";
+      if (data.metrics && data.metrics.parts && data.metrics.parts.length > 1) {
+        partsTxt = "\nPrint Plate Parts (" + data.metrics.parts.length + "):\n" + data.metrics.parts.map(function(pt, i) {
+          return "  " + (i + 1) + ". " + pt.name + " (" + pt.x_size + " x " + pt.y_size + " x " + pt.z_size + " mm)";
+        }).join("\n");
+      }
+      addChatMsg("Built " + data.design_name + " (.FCStd, .STEP, .STL) in Output Folder (" + sec + "s)." + partsTxt, "success");
       showBanner("Success! Saved .FCStd, .STEP, and .STL for " + data.design_name, "ok");
       statusEl.textContent = "Completed in " + sec + "s.";
     } else {
